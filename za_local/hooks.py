@@ -13,6 +13,7 @@ app_home = "/desk/sa-overview"
 from za_local.sa_setup.custom_fields import get_za_local_custom_records
 from za_local.utils.hooks_utils import get_hrms_doctype_js
 from za_local.utils.hrms_detection import is_hrms_installed
+from za_local import payroll_release as _release
 
 # Add to Apps Screen (Frappe v16 desk: one App tile with map logo; workspace icons nest under it)
 # ------------------
@@ -119,6 +120,7 @@ setup_wizard_stages = "za_local.sa_setup.setup_wizard.get_sa_localization_stages
 extend_doctype_class = {
 	"Sales Invoice": "za_local.overrides.vat_invoices.ZASalesInvoice",
 	"Purchase Invoice": "za_local.overrides.vat_invoices.ZAPurchaseInvoice",
+	"Report": ["za_local.payroll_scope.PayrollReportScope"],
 }
 
 # Only register HRMS overrides if HRMS is installed.
@@ -159,6 +161,16 @@ doc_events = {
     },
 	"DocShare": {
 		"validate": "za_local.emp501_company_scope.validate_docshare",
+	},
+	"User": {
+		"validate": "za_local.payroll_scope.check_user",
+	},
+	"User Permission": {
+		"validate": "za_local.payroll_scope.check_user_permission_change",
+		"on_trash": "za_local.payroll_scope.check_user_permission_removal",
+	},
+	"Prepared Report": {
+		"before_insert": "za_local.payroll_scope.check_prepared_report",
 	},
 
 }
@@ -204,6 +216,23 @@ has_permission = {
 	"EMP201 Submission": "za_local.emp201_company_scope.has_permission",
 	"EMP501 Reconciliation": "za_local.emp501_company_scope.has_permission",
 }
+
+# Company control for payroll users, payroll reports and switched-off payroll DocTypes (za_local/payroll_scope.py)
+_scope = "za_local.payroll_scope."
+
+
+def _add(hook, doctype, method):
+	have = hook.get(doctype) or []
+	hook[doctype] = [*([have] if isinstance(have, str) else have), _scope + method]
+
+
+for _dt in _release.RECORD_DOCTYPES:
+	_add(has_permission, _dt, "has_permission")
+	_add(permission_query_conditions, _dt, "query_conditions")
+for _dt in _release.DISABLED_DOCTYPES:
+	_add(has_permission, _dt, "disabled_has_permission")
+	_add(permission_query_conditions, _dt, "disabled_query_conditions")
+_add(has_permission, "Prepared Report", "prepared_report_has_permission")
 
 # Document Events for Specific Workflows
 # ------------------
