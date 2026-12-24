@@ -10,10 +10,10 @@ app_home = "/desk/sa-overview"
 
 # Import hook utility functions for conditional configuration
 # These are called at import time to generate configuration dynamically
+from za_local import payroll_release as _release
 from za_local.sa_setup.custom_fields import get_za_local_custom_records
 from za_local.utils.hooks_utils import get_hrms_doctype_js
 from za_local.utils.hrms_detection import is_hrms_installed
-from za_local import payroll_release as _release
 
 # Add to Apps Screen (Frappe v16 desk: one App tile with map logo; workspace icons nest under it)
 # ------------------
