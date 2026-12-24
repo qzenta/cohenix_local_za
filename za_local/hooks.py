@@ -161,7 +161,7 @@ doc_events = {
         "validate": "za_local.sa_vat.item_sync.sync_item_zero_rated_flag",
     },
 	"DocShare": {
-		"validate": "za_local.emp501_company_scope.validate_docshare",
+		"validate": ["za_local.emp501_company_scope.validate_docshare", "za_local.payroll_scope.check_share"],
 	},
 	"User": {
 		"validate": "za_local.payroll_scope.check_user",

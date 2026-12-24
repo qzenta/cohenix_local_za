@@ -20,6 +20,15 @@ start_redis_port() {
 	exit 1
 }
 
+# The tests run on the approved commits and not on whatever the version-16 branches hold on the day.
+use_commit() {
+	local app="$1" commit="$2"
+	git -C ~/frappe-bench/apps/"$app" fetch --depth 1 "https://github.com/frappe/$app" "$commit"
+	git -C ~/frappe-bench/apps/"$app" checkout --quiet --detach FETCH_HEAD
+	[ "$(git -C ~/frappe-bench/apps/"$app" rev-parse HEAD)" = "$commit" ]
+	echo "$app is at $commit"
+}
+
 cd ~ || exit
 
 sudo apt update
@@ -29,6 +38,7 @@ sudo apt install -y libcups2-dev redis-server mariadb-client libmariadb-dev
 pip install frappe-bench
 
 bench init --skip-assets --python "$(which python)" --frappe-branch "$FRAPPE_BRANCH" ~/frappe-bench
+use_commit frappe "$FRAPPE_COMMIT"
 
 mkdir -p ~/frappe-bench/sites/test_site
 cp -r "${GITHUB_WORKSPACE}/.github/helper/site_config.json" ~/frappe-bench/sites/test_site/
@@ -46,7 +56,9 @@ sed -i 's/watch:/# watch:/g' Procfile
 sed -i 's/schedule:/# schedule:/g' Procfile
 
 bench get-app https://github.com/frappe/erpnext --branch "$ERPNEXT_BRANCH" --resolve-deps
+use_commit erpnext "$ERPNEXT_COMMIT"
 bench get-app https://github.com/frappe/hrms --branch "$HRMS_BRANCH"
+use_commit hrms "$HRMS_COMMIT"
 bench get-app --overwrite za_local "${GITHUB_WORKSPACE}"
 bench setup requirements --dev
 

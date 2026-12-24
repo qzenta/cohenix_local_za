@@ -69,13 +69,24 @@ DISABLED_DOCTYPES = (
 	"Uif U19 Declaration",
 )
 
-# A payroll user with no Company permission is refused these records.
-RECORD_DOCTYPES = (
-	"Employee",
-	"Salary Slip",
-	"Payroll Entry",
-	"EMP201 Submission",
-	"Salary Structure",
-	"Salary Structure Assignment",
-	"Additional Salary",
-)
+# Records that belong to one Company. A payroll user sees a record only if its Company is one of the user's Companies.
+# The value is the field that holds the Company, or the Employee whose Company counts.
+# EMP501 Reconciliation is not here: emp501_company_scope.py already does this for it.
+COMPANY_FIELD = {
+	"Employee": "company",
+	"Salary Slip": "company",
+	"Payroll Entry": "company",
+	"Payroll Period": "company",
+	"EMP201 Submission": "company",
+	"IRP5 Certificate": "company",
+	"Tax Directive": "company",
+	"Salary Structure": "company",
+	"Salary Structure Assignment": "company",
+	"Additional Salary": "company",
+	"Employee ETI Log": "employee",
+}
+
+# Tax tables. The Company field is optional and an empty one means that the table is for every Company.
+SHARED_DOCTYPES = ("Income Tax Slab",)
+
+RECORD_DOCTYPES = (*COMPANY_FIELD, *SHARED_DOCTYPES)

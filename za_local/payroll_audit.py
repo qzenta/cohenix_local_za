@@ -68,8 +68,25 @@ def _write(user, subject, **reference):
 
 
 def _not_recorded(event, account, error):
-	"""The kind of error only. The text of an error can hold values."""
-	frappe.log_error(NOT_RECORDED, f"Event: {event}. Account: {account}. Error: {type(error).__name__}")
+	"""The kind of error only. The text of an error can hold values, and so can the request that frappe.log_error would add to the row.
+
+	This must not stop the sign-in, the save or the job either. If even this row cannot be written, the log file of the site says so.
+	"""
+	text = f"Event: {event}. Account: {account}. Error: {type(error).__name__}"
+	try:
+		frappe.get_doc({"doctype": "Error Log", "method": NOT_RECORDED, "error": text}).insert(ignore_permissions=True)
+	except Exception as e:
+		frappe.logger("payroll_audit").error(f"{NOT_RECORDED}. {text}. Error Log: {type(e).__name__}")
+
+
+def _after_failure(event, account, error):
+	"""For the places where the framework has committed already. Nothing may be raised from here, also not without a database."""
+	try:
+		frappe.db.rollback()
+		_not_recorded(event, account, error)
+		frappe.db.commit()
+	except Exception as e:
+		frappe.logger("payroll_audit").error(f"{NOT_RECORDED}. Event: {event}. Account: {account}. Database: {type(e).__name__}")
 
 
 # ---------------------------------------------------------------------------
@@ -90,9 +107,7 @@ def after_request(response=None, request=None):
 		_write(account, PASSWORD_STEP)
 		frappe.db.commit()
 	except Exception as e:
-		frappe.db.rollback()
-		_not_recorded(PASSWORD_STEP, account, e)
-		frappe.db.commit()
+		_after_failure(PASSWORD_STEP, account, e)
 
 
 def after_job(method=None, kwargs=None, result=None):
@@ -102,9 +117,7 @@ def after_job(method=None, kwargs=None, result=None):
 	try:
 		alert_unfinished_sign_ins()
 	except Exception as e:
-		frappe.db.rollback()
-		_not_recorded(ALERT, "unknown", e)
-		frappe.db.commit()
+		_after_failure(ALERT, "unknown", e)
 
 
 def alert_unfinished_sign_ins():
@@ -166,27 +179,39 @@ class ProtectedFieldAudit:
 	"""Extension of the User class (hook extend_doctype_class). The framework's own method does its work unchanged."""
 
 	def validate_higher_perm_levels(self):
-		sent = self._protected_values()
+		sent, error = self._try(self._protected_values)
 		super().validate_higher_perm_levels()
 		if self.is_new():
 			return
-		levels = self.get_permlevel_access("read")
-		readable = {df.fieldname for df in self.meta.fields if df.permlevel in levels}
-		names = undone_changes(sent, self._protected_values(), readable)
-		if not names:
-			return
 		account = frappe.session.user
-		try:
+		names = []
+		if not error:
+			names, error = self._try(self._undone, sent)
+		if names:
 			frappe.db.savepoint("payroll_audit")
-			_write(
+			_done, error = self._try(
+				_write,
 				account,
 				f"{PROTECTED_FIELDS}: {', '.join(names)}",
 				reference_doctype=self.doctype,
 				reference_name=self.name,
 			)
+			if error:
+				frappe.db.rollback(save_point="payroll_audit")
+		if error:
+			_not_recorded(PROTECTED_FIELDS, account, error)
+
+	def _try(self, run, *args, **kwargs):
+		"""(result, None) or (None, error)."""
+		try:
+			return run(*args, **kwargs), None
 		except Exception as e:
-			frappe.db.rollback(save_point="payroll_audit")
-			_not_recorded(PROTECTED_FIELDS, account, e)
+			return None, e
+
+	def _undone(self, sent):
+		levels = self.get_permlevel_access("read")
+		readable = {df.fieldname for df in self.meta.fields if df.permlevel in levels}
+		return undone_changes(sent, self._protected_values(), readable)
 
 	def _protected_values(self):
 		"""Values of the protected fields, held in memory for the comparison only."""

@@ -7,36 +7,51 @@ pass by the record permissions. Four parts close that. Every part can only refus
 
 1. Giving access. Saving an enabled User is refused if it would hold a payroll role without a Company permission. Removing or narrowing the
    last Company permission is refused while such a role is held. A disabled account may be saved, enabling it again is checked.
-2. Records. For the DocTypes in RECORD_DOCTYPES (payroll_release.py) a payroll user with no Company permission is refused records and gets empty lists.
+2. Records. For the DocTypes in RECORD_DOCTYPES (payroll_release.py) a payroll user is refused every record of another Company and every
+   record without a Company, and with no Company permission gets no record at all. Payroll records cannot be shared, because a share would
+   pass by these checks. EMP501 Reconciliation keeps its own rule for shares (emp501_company_scope.py).
 3. Reports. A payroll report runs only if it is switched on (payroll_release.py) and only for one Company that the user may use:
    - no Company permission: refused;
    - a Company outside the user's Company permissions, or a Company filter that is not one plain name: refused;
    - no Company asked for: the user's only Company is filled in, and with more than one the user must choose;
-   - a result row of another Company, or with no Company where the report has that column: the whole answer is refused.
+   - a result row of another Company or with no Company, or a result without a Company column: the whole answer is refused.
    The checks sit in the Report class, so every caller passes them: the report page, the API, export, dashboards and e-mailed reports.
    Payroll reports are never stored as prepared reports, because a stored result would outlive a change of the user's Company.
 4. Switched-off DocTypes. Records are refused and lists are empty for everyone except Administrator.
 
 A Company permission counts only if it applies to all DocTypes. The only exempt account is Administrator, and a switched-off report is
 refused to Administrator too.
-Limits: code that is run on the server with permissions ignored passes by, and so does a direct database change.
+Limits: code that is run on the server with permissions ignored passes by, and so does a direct database change. A share that was saved
+before this control was installed still counts, so there must be none (payroll_shares). The framework asks no hook when it is asked about a
+DocType as a whole, so a menu or a button can still show for a switched-off DocType. Its records stay refused.
 """
 
 import json
 
 import frappe
 from frappe import _
+from frappe.desk.query_report import get_column_as_dict
 
 from za_local.payroll_release import (
+	COMPANY_FIELD,
 	DISABLED_DOCTYPES,
 	ENABLED_DOCTYPES,
 	ENABLED_REPORTS,
 	OTHER_PAYROLL_REPORTS,
 	PAYROLL_MODULES,
+	RECORD_DOCTYPES,
+	SHARED_DOCTYPES,
 )
 
-PAYROLL_ROLES = frozenset({"Payroll Manager", "Accounts Manager", "Accounts User", "HR Manager", "HR User"})
+PAYROLL_ROLES = frozenset({"Payroll Manager", "Accounts Manager", "Accounts User", "HR Manager", "HR User", "Payroll User"})
 BREAK_GLASS = frozenset({"Administrator"})
+# A Company permission that also names one DocType is limited to it by the framework, whatever the box says.
+FOR_ALL = {
+	"allow": "Company",
+	"for_value": ["is", "set"],
+	"apply_to_all_doctypes": 1,
+	"applicable_for": ["is", "not set"],
+}
 
 
 # ---------------------------------------------------------------------------
@@ -64,19 +79,34 @@ def choose_company(asked, allowed):
 	return asked, None
 
 
+def company_columns(columns):
+	"""[(position, fieldname)] of the Company columns. Columns are read the way the framework reads them, text columns included."""
+	out = []
+	for at, column in enumerate(columns or []):
+		column = get_column_as_dict(column)
+		names = (column.get("fieldname"), column.get("label"), column.get("options"))
+		if any(isinstance(n, str) and n.strip().casefold() == "company" for n in names):
+			out.append((at, column["fieldname"]))
+	return out
+
+
 def foreign_rows(columns, rows, allowed):
-	"""Number of result rows whose Company is not allowed. Only for reports with a Company column."""
-	names = [c.get("fieldname") if isinstance(c, dict) else None for c in columns or []]
-	if "company" not in names:
-		return 0
-	at = names.index("company")
+	"""Number of result rows that are not proven to belong to an allowed Company. Without a Company column that is every row."""
+	at = company_columns(columns)
 	n = 0
 	for row in rows or []:
 		if isinstance(row, dict):
-			n += bool(row) and row.get("company") not in allowed
-		elif isinstance(row, list | tuple) and len(row) > at:
-			n += row[at] not in allowed
+			n += not at or any(row.get(name) not in allowed for _, name in at)
+		else:
+			n += not at or any(len(row) <= i or row[i] not in allowed for i, _ in at)
 	return n
+
+
+def record_allowed(doctype, company, allowed):
+	"""True if a payroll user with the Companies in allowed may use a record of this Company."""
+	if not allowed:
+		return False
+	return company in allowed or (not company and doctype in SHARED_DOCTYPES)
 
 
 # ---------------------------------------------------------------------------
@@ -86,7 +116,7 @@ def foreign_rows(columns, rows, allowed):
 
 def has_company(user, but_not=None):
 	"""True if the user holds a Company permission that applies to all DocTypes, leaving out the record named but_not."""
-	f = {"user": user, "allow": "Company", "for_value": ["is", "set"], "apply_to_all_doctypes": 1}
+	f = {"user": user, **FOR_ALL}
 	if but_not:
 		f["name"] = ["!=", but_not]
 	return bool(frappe.db.exists("User Permission", f))
@@ -97,7 +127,7 @@ def allowed_companies(user):
 		set(
 			frappe.get_all(
 				"User Permission",
-				filters={"user": user, "allow": "Company", "for_value": ["is", "set"], "apply_to_all_doctypes": 1},
+				filters={"user": user, **FOR_ALL},
 				pluck="for_value",
 			)
 		)
@@ -141,10 +171,16 @@ def _refuse_removal(user):
 def check_user_permission_change(doc, method=None):
 	if doc.is_new():
 		return
-	old = frappe.db.get_value("User Permission", doc.name, ["user", "allow", "apply_to_all_doctypes"], as_dict=True)
-	if not old or old.allow != "Company" or not old.apply_to_all_doctypes or not held_and_active(old.user):
+	old = frappe.db.get_value("User Permission", doc.name, ["user", "allow", "apply_to_all_doctypes", "applicable_for"], as_dict=True)
+	if not old or old.allow != "Company" or not old.apply_to_all_doctypes or old.applicable_for or not held_and_active(old.user):
 		return
-	still = doc.user == old.user and doc.allow == "Company" and doc.for_value and doc.apply_to_all_doctypes
+	still = (
+		doc.user == old.user
+		and doc.allow == "Company"
+		and doc.for_value
+		and doc.apply_to_all_doctypes
+		and not doc.applicable_for
+	)
 	if not still and not has_company(old.user, but_not=doc.name):
 		_refuse_removal(old.user)
 
@@ -159,16 +195,62 @@ def check_user_permission_removal(doc, method=None):
 # ---------------------------------------------------------------------------
 
 
-def blocked(user):
-	return user not in BREAK_GLASS and bool(PAYROLL_ROLES & set(frappe.get_roles(user))) and not has_company(user)
+def scoped(user):
+	return user not in BREAK_GLASS and bool(PAYROLL_ROLES & set(frappe.get_roles(user)))
+
+
+def company_of(doc):
+	field = COMPANY_FIELD.get(doc.doctype, "company")
+	if field == "company" and doc.get("company"):
+		return doc.company
+	# A new record may name only the Employee. The framework fills in the Company after this check.
+	if field == "employee" or (doc.is_new() and doc.doctype != "Employee"):
+		return doc.get("employee") and frappe.db.get_value("Employee", doc.employee, "company")
+	return None
 
 
 def has_permission(doc, ptype=None, user=None):
-	return not blocked(user or frappe.session.user)
+	user = user or frappe.session.user
+	return not scoped(user) or record_allowed(doc.doctype, company_of(doc), allowed_companies(user))
 
 
 def query_conditions(user=None, doctype=None):
-	return "1 = 0" if blocked(user or frappe.session.user) else ""
+	user = user or frappe.session.user
+	if not scoped(user):
+		return ""
+	allowed = allowed_companies(user)
+	if not allowed or doctype not in RECORD_DOCTYPES:
+		return "1 = 0"
+	names = ", ".join(frappe.db.escape(c, percent=False) for c in allowed)
+	if COMPANY_FIELD.get(doctype) == "employee":
+		return f"`tab{doctype}`.`employee` in (select `name` from `tabEmployee` where `company` in ({names}))"
+	condition = f"`tab{doctype}`.`company` in ({names})"
+	if doctype in SHARED_DOCTYPES:
+		condition = f"({condition} or ifnull(`tab{doctype}`.`company`, '') = '')"
+	return condition
+
+
+def _no_share(doctype, name):
+	if doctype == "EMP501 Reconciliation":
+		return False
+	return (
+		doctype in ENABLED_DOCTYPES
+		or doctype in DISABLED_DOCTYPES
+		or doctype in RECORD_DOCTYPES
+		or (doctype == "Prepared Report" and _is_payroll_report_name(frappe.db.get_value(doctype, name, "report_name")))
+	)
+
+
+def check_share(doc, method=None):
+	"""doc_events validate hook for DocShare. The framework gives a shared record without asking the checks above."""
+	if _no_share(doc.share_doctype, doc.share_name):
+		frappe.throw(_("Payroll records cannot be shared."), frappe.PermissionError, title=_("Share refused"))
+
+
+def payroll_shares():
+	"""Names of the saved shares of payroll records. Must be empty before the control is relied on."""
+	rows = frappe.get_all("DocShare", fields=["name", "share_doctype", "share_name"])
+	return [r.name for r in rows if _no_share(r.share_doctype, r.share_name)]
 
 
 def disabled_has_permission(doc, ptype=None, user=None):
@@ -240,18 +322,27 @@ class PayrollReportScope:
 			return run(filters)
 		check_enabled(self)
 		self.disable_prepared_report_automation = 1
-		user = frappe.session.user
-		res = run(scoped_filters(filters, user))
-		if user not in BREAK_GLASS and res and len(res) > 1 and foreign_rows(res[0], res[1], allowed_companies(user)):
-			_deny(_("The result held records of another Company and was not shown."))
+		# the session user, and the user for whom an e-mailed report is run
+		users = {frappe.session.user, frappe.flags.payroll_report_user or frappe.session.user} - BREAK_GLASS
+		for user in sorted(users):
+			filters = scoped_filters(filters, user)
+		res = run(filters if users else scoped_filters(filters, frappe.session.user))
+		if any(res and len(res) > 1 and foreign_rows(res[0], res[1], allowed_companies(user)) for user in users):
+			_deny(_("The result held records that are not proven to belong to your Company and was not shown."))
 		return res
 
 	def run_query_report(self, filters=None, user=None, *args, **kwargs):
 		"""E-mailed reports run in the background for another user than the session user."""
-		if self._payroll:
-			check_enabled(self)
-			filters = scoped_filters(filters, user or frappe.session.user)
-		return super().run_query_report(filters, user, *args, **kwargs)
+		if not self._payroll:
+			return super().run_query_report(filters, user, *args, **kwargs)
+		check_enabled(self)
+		filters = scoped_filters(filters, user or frappe.session.user)
+		before = frappe.flags.payroll_report_user
+		frappe.flags.payroll_report_user = user
+		try:
+			return super().run_query_report(filters, user, *args, **kwargs)
+		finally:
+			frappe.flags.payroll_report_user = before
 
 	def run_standard_report(self, filters, limit, user):
 		if self._payroll:
@@ -261,12 +352,16 @@ class PayrollReportScope:
 
 
 def _is_payroll_report_name(name):
-	row = frappe.db.get_value("Report", name, ["name", "module", "ref_doctype", "reference_report"], as_dict=True)
-	if not row:
-		return False
-	return is_payroll_report(row.name, row.module, row.ref_doctype) or bool(
-		row.reference_report and row.reference_report != name and _is_payroll_report_name(row.reference_report)
-	)
+	seen = set()
+	while name and name not in seen:
+		seen.add(name)
+		row = frappe.db.get_value("Report", name, ["name", "module", "ref_doctype", "reference_report"], as_dict=True)
+		if not row:
+			return False
+		if is_payroll_report(row.name, row.module, row.ref_doctype):
+			return True
+		name = row.reference_report
+	return False
 
 
 def check_prepared_report(doc, method=None):

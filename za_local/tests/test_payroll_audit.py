@@ -22,7 +22,13 @@ def fake_frappe(response=None, cached=b"a@example.invalid"):
 
 
 def written(f):
-	return [c.args[0] for c in f.get_doc.call_args_list]
+	return [c.args[0] for c in f.get_doc.call_args_list if c.args[0]["doctype"] != "Error Log"]
+
+
+def errors(f):
+	"""(title, text) of the Error Log rows."""
+	rows = [c.args[0] for c in f.get_doc.call_args_list if c.args[0]["doctype"] == "Error Log"]
+	return [(r["method"], r["error"]) for r in rows]
 
 
 class TestPasswordStep(unittest.TestCase):
@@ -46,7 +52,7 @@ class TestPasswordStep(unittest.TestCase):
 			[{"doctype": "Activity Log", "user": "a@example.invalid", "subject": audit.PASSWORD_STEP}],
 		)
 		f.db.commit.assert_called_once()
-		f.log_error.assert_not_called()
+		self.assertFalse(errors(f))
 		self.assertFalse([s for s in SECRETS if s in str(written(f))])
 
 	def test_other_answers_write_nothing(self):
@@ -54,7 +60,7 @@ class TestPasswordStep(unittest.TestCase):
 		with patch.object(audit, "frappe", f):
 			audit.after_request()
 		f.get_doc.assert_not_called()
-		f.log_error.assert_not_called()
+		self.assertFalse(errors(f))
 
 	def test_failure_is_visible_and_holds_no_value(self):
 		f = fake_frappe(STEP)
@@ -62,7 +68,7 @@ class TestPasswordStep(unittest.TestCase):
 		with patch.object(audit, "frappe", f):
 			audit.after_request()
 		f.db.rollback.assert_called_once()
-		title, text = f.log_error.call_args.args
+		title, text = errors(f)[-1]
 		self.assertEqual(title, audit.NOT_RECORDED)
 		self.assertIn("a@example.invalid", text)
 		self.assertIn("ValueError", text)
@@ -72,8 +78,8 @@ class TestPasswordStep(unittest.TestCase):
 		f = fake_frappe(STEP, cached=None)
 		with patch.object(audit, "frappe", f):
 			audit.after_request()
-		f.get_doc.assert_not_called()
-		self.assertIn("Account: unknown", f.log_error.call_args.args[1])
+		self.assertFalse(written(f))
+		self.assertIn("Account: unknown", errors(f)[-1][1])
 
 
 class TestAlert(unittest.TestCase):
@@ -131,7 +137,7 @@ class TestAlert(unittest.TestCase):
 			job.assert_not_called()
 			audit.after_job(method=audit.SCHEDULED_JOB)
 			job.assert_called_once()
-		self.assertNotIn("synthetic-password", f.log_error.call_args.args[1])
+		self.assertNotIn("synthetic-password", errors(f)[-1][1])
 
 	def test_failed_alert_is_visible(self):
 		for f in (
@@ -139,8 +145,8 @@ class TestAlert(unittest.TestCase):
 			self.run_job([], managers=()),
 		):
 			self.assertEqual(f.db.set_value.call_args.args[3], "Failed")
-			self.assertEqual(f.log_error.call_args.args[0], audit.NOT_RECORDED)
-			self.assertNotIn("synthetic-password", f.log_error.call_args.args[1])
+			self.assertEqual(errors(f)[-1][0], audit.NOT_RECORDED)
+			self.assertNotIn("synthetic-password", errors(f)[-1][1])
 
 
 class FrameworkUser:
@@ -178,6 +184,21 @@ class AuditedUser(audit.ProtectedFieldAudit, FrameworkUser):
 
 def role(name):
 	return SimpleNamespace(name="row-" + name, get=lambda f: name if f == "role" else None)
+
+
+class TestNothingIsRaised(unittest.TestCase):
+	def test_without_a_database(self):
+		"""After a finished sign-in or job an error of the recorder must not reach the framework, whatever fails."""
+		for broken in ("rollback", "commit"):
+			f = fake_frappe(STEP)
+			f.get_doc.return_value.insert.side_effect = ValueError("synthetic-password")
+			getattr(f.db, broken).side_effect = RuntimeError("synthetic-password")
+			with patch.object(audit, "frappe", f):
+				audit.after_request()
+				with patch.object(audit, "alert_unfinished_sign_ins", side_effect=ValueError):
+					audit.after_job(audit.SCHEDULED_JOB)
+			self.assertTrue(f.logger.return_value.error.called)
+			self.assertNotIn("synthetic-password", str(f.logger.return_value.error.call_args_list))
 
 
 class TestProtectedFields(unittest.TestCase):
@@ -220,6 +241,13 @@ class TestProtectedFields(unittest.TestCase):
 			f, _ = self.save(sent, new=new)
 			f.get_doc.assert_not_called()
 
+	def test_an_error_in_the_comparison_does_not_stop_the_save(self):
+		with patch.object(audit, "undone_changes", side_effect=ValueError("synthetic-password")):
+			f, doc = self.save({"login_after": 7})
+		self.assertEqual(doc.values["login_after"], 0)
+		self.assertIn("ValueError", errors(f)[-1][1])
+		self.assertNotIn("synthetic-password", errors(f)[-1][1])
+
 	def test_a_hidden_field_that_arrives_empty_is_no_attempt(self):
 		f, _ = self.save({"bio": "new", "roles": []})
 		f.get_doc.assert_not_called()
@@ -229,6 +257,6 @@ class TestProtectedFields(unittest.TestCase):
 	def test_failure_does_not_stop_the_save_and_is_visible(self):
 		f, doc = self.save({"login_after": 7}, error=ValueError("7"))
 		f.db.rollback.assert_called_once_with(save_point="payroll_audit")
-		self.assertEqual(f.log_error.call_args.args[0], audit.NOT_RECORDED)
-		self.assertIn("ValueError", f.log_error.call_args.args[1])
+		self.assertEqual(errors(f)[-1][0], audit.NOT_RECORDED)
+		self.assertIn("ValueError", errors(f)[-1][1])
 		self.assertEqual(doc.values["login_after"], 0)
