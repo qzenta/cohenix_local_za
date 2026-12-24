@@ -14,7 +14,8 @@ It refuses nothing, allows nothing, and changes no permission and no value of th
 Never recorded: passwords, codes, tokens and field values.
 If a record cannot be written, the sign-in or the save goes on as before, and the Error Log names the event and the kind of error only.
 Limits:
-- if the save itself fails afterwards, it is rolled back together with this record. The user then sees the error of the framework;
+- if the save itself fails afterwards, it is rolled back together with this record and with an Error Log row about it. The user then sees
+  the error of the framework;
 - a protected field that the account may not even see arrives empty with every ordinary save of the form. An empty value for such a field
   is therefore not recorded.
 """
@@ -134,6 +135,12 @@ def alert_unfinished_sign_ins():
 	for row in rows:
 		status = "Closed"
 		try:
+			# Two jobs can end at the same time. The second one waits here and then finds the row taken.
+			if not frappe.db.get_value(
+				"Activity Log", {"name": row.name, "status": ["is", "not set"]}, "name", for_update=True
+			):
+				frappe.db.commit()
+				continue
 			sign_ins = frappe.get_all(
 				"Activity Log",
 				filters={
@@ -188,16 +195,7 @@ class ProtectedFieldAudit:
 		if not error:
 			names, error = self._try(self._undone, sent)
 		if names:
-			frappe.db.savepoint("payroll_audit")
-			_done, error = self._try(
-				_write,
-				account,
-				f"{PROTECTED_FIELDS}: {', '.join(names)}",
-				reference_doctype=self.doctype,
-				reference_name=self.name,
-			)
-			if error:
-				frappe.db.rollback(save_point="payroll_audit")
+			_done, error = self._try(self._record, account, names)
 		if error:
 			_not_recorded(PROTECTED_FIELDS, account, error)
 
@@ -207,6 +205,19 @@ class ProtectedFieldAudit:
 			return run(*args, **kwargs), None
 		except Exception as e:
 			return None, e
+
+	def _record(self, account, names):
+		frappe.db.savepoint("payroll_audit")
+		try:
+			_write(
+				account,
+				f"{PROTECTED_FIELDS}: {', '.join(names)}",
+				reference_doctype=self.doctype,
+				reference_name=self.name,
+			)
+		except Exception:
+			frappe.db.rollback(save_point="payroll_audit")
+			raise
 
 	def _undone(self, sent):
 		levels = self.get_permlevel_access("read")

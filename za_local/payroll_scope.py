@@ -14,6 +14,7 @@ pass by the record permissions. Four parts close that. Every part can only refus
    - no Company permission: refused;
    - a Company outside the user's Company permissions, or a Company filter that is not one plain name: refused;
    - no Company asked for: the user's only Company is filled in, and with more than one the user must choose;
+   - an e-mailed report runs with the rights of the user that it names, and only Administrator may name another user than himself;
    - a result row of another Company or with no Company, or a result without a Company column: the whole answer is refused.
    The checks sit in the Report class, so every caller passes them: the report page, the API, export, dashboards and e-mailed reports.
    Payroll reports are never stored as prepared reports, because a stored result would outlive a change of the user's Company.
@@ -23,7 +24,8 @@ A Company permission counts only if it applies to all DocTypes. The only exempt 
 refused to Administrator too.
 Limits: code that is run on the server with permissions ignored passes by, and so does a direct database change. A share that was saved
 before this control was installed still counts, so there must be none (payroll_shares). The framework asks no hook when it is asked about a
-DocType as a whole, so a menu or a button can still show for a switched-off DocType. Its records stay refused.
+DocType as a whole, so a menu or a button can still show for a switched-off DocType. Its records stay refused. A report that a developer or
+a Script Manager writes is trusted code: it is only known as a payroll report by its module, its DocType or the lists in payroll_release.py.
 """
 
 import json
@@ -199,19 +201,35 @@ def scoped(user):
 	return user not in BREAK_GLASS and bool(PAYROLL_ROLES & set(frappe.get_roles(user)))
 
 
-def company_of(doc):
+def companies_of(doc):
+	"""Every Company that the user must be allowed to use for this record: as it is saved, and as it is handed in now."""
 	field = COMPANY_FIELD.get(doc.doctype, "company")
-	if field == "company" and doc.get("company"):
-		return doc.company
-	# A new record may name only the Employee. The framework fills in the Company after this check.
-	if field == "employee" or (doc.is_new() and doc.doctype != "Employee"):
-		return doc.get("employee") and frappe.db.get_value("Employee", doc.employee, "company")
-	return None
+	has_employee = doc.doctype != "Employee" and doc.meta.has_field("employee")
+	employee = doc.get("employee") if has_employee else None
+	fields = [f for f in ("company", "employee") if f == field or (f == "employee" and has_employee)]
+	saved = frappe.db.get_value(doc.doctype, doc.name, fields, as_dict=True) if doc.name else None
+	found = []
+	if field == "company":
+		if saved:
+			found.append(saved.company)
+		if saved or not employee or doc.get("company"):
+			# a new record may name only the Employee, the framework fills in the Company after this check
+			found.append(doc.get("company"))
+	elif saved:
+		found.append(frappe.db.get_value("Employee", saved.employee, "company"))
+	if employee and not (saved and field == "company" and saved.employee == employee):
+		# The payroll code reads the salary of the Employee whatever Company the record names, so both must be allowed.
+		# A saved record keeps its own Company when the Employee moves to another one later.
+		found.append(frappe.db.get_value("Employee", employee, "company"))
+	return found or [None]
 
 
 def has_permission(doc, ptype=None, user=None):
 	user = user or frappe.session.user
-	return not scoped(user) or record_allowed(doc.doctype, company_of(doc), allowed_companies(user))
+	if not scoped(user):
+		return True
+	allowed = allowed_companies(user)
+	return all(record_allowed(doc.doctype, company, allowed) for company in companies_of(doc))
 
 
 def query_conditions(user=None, doctype=None):
@@ -300,7 +318,10 @@ class PayrollReportScope:
 
 	@property
 	def _payroll(self):
-		return is_payroll_report(self.name, self.module, self.ref_doctype)
+		"""Also true for a saved copy of a payroll report, whatever module and DocType the copy names."""
+		return is_payroll_report(self.name, self.module, self.ref_doctype) or bool(
+			self.reference_report and _is_payroll_report_name(self.reference_report)
+		)
 
 	def is_permitted(self):
 		if self._payroll:
@@ -333,10 +354,10 @@ class PayrollReportScope:
 
 	def run_query_report(self, filters=None, user=None, *args, **kwargs):
 		"""E-mailed reports run in the background for another user than the session user."""
-		if not self._payroll:
-			return super().run_query_report(filters, user, *args, **kwargs)
-		check_enabled(self)
-		filters = scoped_filters(filters, user or frappe.session.user)
+		if self._payroll:
+			check_enabled(self)
+			filters = scoped_filters(filters, user or frappe.session.user)
+		# set for every report, because the framework may go on to run another report than this one
 		before = frappe.flags.payroll_report_user
 		frappe.flags.payroll_report_user = user
 		try:
@@ -362,6 +383,13 @@ def _is_payroll_report_name(name):
 			return True
 		name = row.reference_report
 	return False
+
+
+def check_mailed_report(doc, method=None):
+	"""doc_events validate hook for Auto Email Report. Such a report runs with the rights of the user that it names."""
+	user = frappe.session.user
+	if user not in BREAK_GLASS and doc.user != user and _is_payroll_report_name(doc.report):
+		_deny(_("A payroll report can only be e-mailed with your own rights. Set the user of this record to yourself."))
 
 
 def check_prepared_report(doc, method=None):

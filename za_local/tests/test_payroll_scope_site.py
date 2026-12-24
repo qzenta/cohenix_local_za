@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import frappe
 from frappe.desk.query_report import run
+from frappe.utils import add_to_date, now_datetime
 
 from za_local import payroll_audit, payroll_scope
 from za_local.payroll_release import (
@@ -132,7 +133,77 @@ class TestRecords(SiteCase):
 		self.assertEqual(self.names("Employee"), [])
 
 
+	def test_foreign_employee_on_a_record_of_the_own_company(self):
+		"""The payroll code would read the salary of that Employee."""
+		employees = [d for d, field in COMPANY_FIELD.items() if frappe.get_meta(d).has_field("employee") and d != "Employee"]
+		self.assertIn("Salary Slip", employees)
+		for doctype in employees:
+			with self.subTest(doctype):
+				self.read_right(doctype)
+				own = {"doctype": doctype, "company": A, "employee": "ZZ-EMP-A"}
+				self.assertTrue(payroll_scope.has_permission(frappe.get_doc(own), "create", USER))
+				self.assertFalse(payroll_scope.has_permission(frappe.get_doc({**own, "employee": "ZZ-EMP-B"}), "create", USER))
+				self.assertFalse(payroll_scope.has_permission(frappe.get_doc({**own, "employee": "ZZ-EMP-B", "name": "x"}), "read", USER))
+				saved = row(doctype, "ZZ-A", company=A, employee="ZZ-EMP-A")
+				saved.employee = "ZZ-EMP-B"
+				self.assertFalse(payroll_scope.has_permission(saved, "write", USER))
+
+	def test_a_foreign_record_cannot_be_handed_in_as_an_own_one(self):
+		"""The framework asks about the values that the user sends, not about the saved ones."""
+		for doctype in COMPANY_FIELD:
+			if doctype == "Employee":
+				continue
+			with self.subTest(doctype):
+				self.read_right(doctype)
+				for key, company, employee in (("B", B, "ZZ-EMP-B"), ("N", None, None)):
+					doc = row(doctype, f"ZZ-{key}", company=company, employee=employee)
+					doc.update({"company": A, "employee": "ZZ-EMP-A"})
+					self.assertFalse(payroll_scope.has_permission(doc, "write", USER))
+				doc = row(doctype, "ZZ-A", company=A, employee="ZZ-EMP-A")
+				self.assertTrue(payroll_scope.has_permission(doc, "write", USER))
+				if COMPANY_FIELD[doctype] == "company":
+					doc.company = None
+					self.assertFalse(payroll_scope.has_permission(doc, "write", USER))
+
+	def test_a_saved_record_stays_when_the_employee_moves(self):
+		saved = row("Salary Slip", "ZZ-A", company=A, employee="ZZ-EMP-A")
+		saved.set("__islocal", None)
+		frappe.db.set_value("Employee", "ZZ-EMP-A", "company", B)
+		self.assertTrue(payroll_scope.has_permission(frappe.get_doc("Salary Slip", "ZZ-A"), "read", USER))
+
+	def test_switched_off_doctypes(self):
+		self.role("System Manager")
+		for doctype in DISABLED_DOCTYPES:
+			with self.subTest(doctype):
+				if frappe.get_meta(doctype).issingle:
+					self.assertFalse(payroll_scope.disabled_has_permission(frappe.get_doc({"doctype": doctype}), "read", USER))
+					continue
+				self.read_right(doctype)
+				row(doctype, "ZZ-X", company=A, employee="ZZ-EMP-A")
+				self.assertEqual(self.names(doctype), [])
+				self.assertFalse(self.may_read(doctype, "ZZ-X"))
+
+	def test_active_tax_directive_of_a_foreign_employee(self):
+		from za_local.sa_payroll.doctype.tax_directive.tax_directive import get_active_directive
+
+		self.read_right("Tax Directive")
+		for key, company in (("A", A), ("B", B)):
+			row(
+				"Tax Directive", f"ZZ-{key}", company=company, employee=f"ZZ-EMP-{key}", docstatus=1, status="Active",
+				effective_from="2026-01-01",
+			)
+		frappe.set_user(USER)
+		self.assertEqual(get_active_directive("ZZ-EMP-A", "2026-06-01").name, "ZZ-A")
+		self.assertIsNone(get_active_directive("ZZ-EMP-B", "2026-06-01"))
+
+
 class TestGivingAccess(SiteCase):
+	def test_role_through_a_real_save(self):
+		frappe.db.delete("User Permission", {"name": self.permission.name})
+		doc = frappe.get_doc("User", USER)
+		doc.append("roles", {"role": "HR User"})
+		self.assertRaises(frappe.PermissionError, doc.save)
+
 	def test_last_company_permission_stays(self):
 		doc = frappe.get_doc("User Permission", self.permission.name)
 		doc.applicable_for = "ToDo"
@@ -218,6 +289,60 @@ class TestReports(SiteCase):
 		self.assertIsNone(frappe.flags.payroll_report_user)
 		self.assertEqual(len(report.get_data(user="Administrator", filters={})[1]), 2)
 
+	def copy_of(self, report):
+		frappe.db.delete("Report", {"name": "ZZ Copy"})
+		row(
+			"Report", "ZZ Copy", report_name="ZZ Copy", ref_doctype="ToDo", module="Desk", report_type="Custom Report",
+			is_standard="No", reference_report=report,
+		)
+		return frappe.get_doc("Report", "ZZ Copy")
+
+	def test_mailed_copy_of_a_payroll_report(self):
+		"""The copy names a DocType and a module outside payroll."""
+		self.report("select name, company from `tabSalary Slip` where name like 'ZZ-%%'")
+		filters = {"from_date": "2026-01-01", "to_date": "2026-12-31"}
+		for own_company in (True, False):
+			if not own_company:
+				frappe.db.delete("User Permission", {"name": self.permission.name})
+				self.forget()
+			for report in (QUERY_REPORT, "Salary Register", "Bank Remittance"):
+				with self.subTest(f"{report}, Company permission: {own_company}"):
+					self.assertRaises(
+						frappe.PermissionError, self.copy_of(report).get_data, user=USER, filters=dict(filters)
+					)
+
+	def test_the_user_of_a_mailed_report_reaches_the_inner_report(self):
+		"""Also when the outer report would not be known as a payroll report."""
+		self.report("select name, company from `tabSalary Slip` where name like 'ZZ-%%'")
+		with patch.object(payroll_scope.PayrollReportScope, "_payroll", property(lambda r: r.name == QUERY_REPORT)):
+			self.assertRaises(frappe.PermissionError, self.copy_of(QUERY_REPORT).get_data, user=USER, filters={})
+		self.assertIsNone(frappe.flags.payroll_report_user)
+
+	def test_mail_with_the_rights_of_another_user(self):
+		self.role("Report Manager")
+		self.copy_of("Salary Register")
+		frappe.set_user(USER)
+		for report, user, refused in (
+			("Salary Register", "Administrator", True),
+			("ZZ Copy", "Administrator", True),
+			("Salary Register", USER, False),
+			("ToDo", "Administrator", False),
+		):
+			with self.subTest(f"{report} {user}"):
+				doc = frappe.get_doc({
+					"doctype": "Auto Email Report", "report": report, "user": user, "email_to": USER, "format": "CSV",
+				})
+				if refused:
+					self.assertRaises(frappe.PermissionError, doc.run_method, "validate")
+				else:
+					payroll_scope.check_mailed_report(doc)
+
+	def test_switched_off_and_prepared_reports(self):
+		frappe.set_user(USER)
+		self.assertRaises(frappe.PermissionError, run, "Bank Remittance", filters={"company": A})
+		stored = frappe.get_doc({"doctype": "Prepared Report", "report_name": "Salary Register"})
+		self.assertRaises(frappe.PermissionError, stored.insert, ignore_permissions=True)
+
 	def test_a_circle_of_saved_copies_ends(self):
 		for name, other in (("ZZ Circle 1", "ZZ Circle 2"), ("ZZ Circle 2", "ZZ Circle 1")):
 			row("Report", name, report_name=name, ref_doctype="ToDo", module="Desk", report_type="Custom Report", reference_report=other)
@@ -232,7 +357,8 @@ class TestReports(SiteCase):
 		pattern = re.compile(rf"""(?:tab|["'])(?:{tables})(?:`|["'])""")
 		open_reports = set()
 		for app in frappe.get_installed_apps():
-			for path in Path(frappe.get_app_path(app)).glob("*/report/*/*.py"):
+			folder = Path(frappe.get_app_path(app))
+			for path in (*folder.glob("*/report/*/*.py"), *folder.glob("*/report/*/*.json")):
 				if path.name.startswith("test_") or not pattern.search(path.read_text(encoding="utf-8")):
 					continue
 				found = frappe.db.get_value("Report", {"name": ["like", path.parent.name.replace("_", "%")]}, ["name", "module", "ref_doctype"])
@@ -258,6 +384,23 @@ class TestRecorder(SiteCase):
 		)
 		self.assertEqual([r.subject for r in rows], [f"{payroll_audit.PROTECTED_FIELDS}: roles"])
 		self.assertNotIn("System Manager", str(rows))
+
+	def test_unfinished_sign_in_in_the_real_database(self):
+		manager = "zz-manager@example.invalid"
+		row("User", manager, email=manager, first_name="Synthetic", enabled=1, user_type="System User")
+		row("Has Role", "zz-role-manager", parent=manager, parenttype="User", parentfield="roles", role="System Manager")
+		started = add_to_date(now_datetime(), seconds=-payroll_audit.WAIT_SECONDS - 60)
+		for name, status in (("ZZ-OPEN", None), ("ZZ-TAKEN", "Closed")):
+			row("Activity Log", name, user=USER, subject=payroll_audit.PASSWORD_STEP, status=status)
+			frappe.db.set_value("Activity Log", name, "creation", started, update_modified=False)
+		# a commit would keep the synthetic rows
+		with patch.object(frappe, "sendmail") as mail, patch.object(frappe.db, "commit"), patch.object(frappe.db, "rollback"):
+			payroll_audit.alert_unfinished_sign_ins()
+			payroll_audit.alert_unfinished_sign_ins()
+		sent = [c.kwargs["message"] for c in mail.call_args_list if USER in c.kwargs["message"]]
+		self.assertEqual(len(sent), 1)
+		self.assertIn(manager, mail.call_args_list[0].kwargs["recipients"])
+		self.assertEqual(frappe.db.get_value("Activity Log", "ZZ-OPEN", "status"), "Closed")
 
 	def test_error_row_holds_no_request_value(self):
 		"""frappe.log_error adds the request to the row, and a saved User record in it can hold a new password."""

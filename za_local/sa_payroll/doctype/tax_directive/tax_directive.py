@@ -142,8 +142,8 @@ def get_active_directive(employee, date=None):
 	if not date:
 		date = today()
 
-	# frappe.get_all bypasses permissions, so authorise explicitly: a tax directive
-	# reveals an employee's SARS-approved tax treatment.
+	# A tax directive reveals an employee's SARS-approved tax treatment. The check of the DocType gives a clear
+	# message, and frappe.get_list below returns only directives that the user may read.
 	if not frappe.has_permission("Tax Directive", "read"):
 		frappe.throw(
 			_("You are not permitted to read Tax Directives."),
@@ -151,7 +151,7 @@ def get_active_directive(employee, date=None):
 			title=_("Insufficient Permission"),
 		)
 
-	directives = frappe.get_all(
+	directives = frappe.get_list(
 		"Tax Directive",
 		filters={
 			"employee": employee,

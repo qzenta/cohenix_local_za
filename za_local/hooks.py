@@ -173,6 +173,9 @@ doc_events = {
 	"Prepared Report": {
 		"before_insert": "za_local.payroll_scope.check_prepared_report",
 	},
+	"Auto Email Report": {
+		"validate": "za_local.payroll_scope.check_mailed_report",
+	},
 
 }
 
