@@ -20,6 +20,7 @@ Limits:
   is therefore not recorded.
 """
 
+from contextlib import suppress
 from datetime import timedelta
 
 import frappe
@@ -68,6 +69,12 @@ def _write(user, subject, **reference):
 	)
 
 
+def _to_log_file(text):
+	"""The last resort. If the log file cannot be written either, there is no place left, and the sign-in, the save or the job goes on."""
+	with suppress(Exception):
+		frappe.logger("payroll_audit").error(text)
+
+
 def _not_recorded(event, account, error):
 	"""The kind of error only. The text of an error can hold values, and so can the request that frappe.log_error would add to the row.
 
@@ -77,7 +84,7 @@ def _not_recorded(event, account, error):
 	try:
 		frappe.get_doc({"doctype": "Error Log", "method": NOT_RECORDED, "error": text}).insert(ignore_permissions=True)
 	except Exception as e:
-		frappe.logger("payroll_audit").error(f"{NOT_RECORDED}. {text}. Error Log: {type(e).__name__}")
+		_to_log_file(f"{NOT_RECORDED}. {text}. Error Log: {type(e).__name__}")
 
 
 def _after_failure(event, account, error):
@@ -87,7 +94,7 @@ def _after_failure(event, account, error):
 		_not_recorded(event, account, error)
 		frappe.db.commit()
 	except Exception as e:
-		frappe.logger("payroll_audit").error(f"{NOT_RECORDED}. Event: {event}. Account: {account}. Database: {type(e).__name__}")
+		_to_log_file(f"{NOT_RECORDED}. Event: {event}. Account: {account}. Database: {type(e).__name__}")
 
 
 # ---------------------------------------------------------------------------

@@ -12,6 +12,7 @@ pass by the record permissions. Five parts close that. Every part can only refus
    pass by these checks. EMP501 Reconciliation keeps its own rule for shares (emp501_company_scope.py).
    Other records about people (leave, attendance, claims and so on) of another Company are refused to a payroll user as well. They can be
    shared, because HRMS shares them with an approver, but not with everyone and not with a payroll user who may not use their Company.
+   Both kinds are refused too if they newly name a record of another Company, for example an Employee in a table of a payroll entry.
 3. Reports. A payroll report runs only if it is switched on (payroll_release.py) and only for one Company that the user may use:
    - no Company permission: refused;
    - a Company outside the user's Company permissions, or a Company filter that is not one plain name: refused;
@@ -246,7 +247,7 @@ def has_permission(doc, ptype=None, user=None):
 	if not scoped(user):
 		return True
 	allowed = allowed_companies(user)
-	return all(record_allowed(doc.doctype, company, allowed) for company in companies_of(doc))
+	return all(record_allowed(doc.doctype, company, allowed) for company in companies_of(doc)) and not foreign_links(doc, allowed)
 
 
 def query_conditions(user=None, doctype=None):
@@ -284,7 +285,60 @@ def people_fields(doctype):
 def people_has_permission(doc, ptype=None, user=None):
 	"""has_permission hook for every DocType. Refuses a payroll user a record about people of a Company the user may not use."""
 	user = user or frappe.session.user
-	return not scoped(user) or people_record_allowed(doc, allowed_companies(user))
+	if not scoped(user):
+		return True
+	allowed = allowed_companies(user)
+	if not people_record_allowed(doc, allowed):
+		return False
+	# records of payroll are looked at in has_permission
+	checked = doc.meta.module in PEOPLE_MODULES or any(people_fields(doc.doctype))
+	return not checked or doc.doctype in RECORD_DOCTYPES or not foreign_links(doc, allowed)
+
+
+def _company_field(doctype):
+	"""The field that leads to the Company of a payroll record or a record about people, else None."""
+	if doctype in COMPANY_FIELD:
+		return COMPANY_FIELD[doctype]
+	company, employee = people_fields(doctype)
+	return "company" if company else (employee or [None])[0]
+
+
+def _links(doc):
+	"""{(DocType, name)} of every payroll record and record about people that the record names, also in the rows of its tables."""
+	found = set()
+	rows = [doc, *(row for table in doc.meta.get_table_fields() for row in doc.get(table.fieldname) or [])]
+	for row in rows:
+		for df in frappe.get_meta(row.doctype).get("fields", {"fieldtype": ["in", ["Link", "Dynamic Link"]]}):
+			target = df.options if df.fieldtype == "Link" else row.get(df.options)
+			if target and row.get(df.fieldname) and _company_field(target):
+				found.add((target, row.get(df.fieldname)))
+	return found
+
+
+def _companies_of_names(doctype, names):
+	"""{name: Company} of saved records."""
+	field = _company_field(doctype)
+	found = dict(frappe.get_all(doctype, filters={"name": ["in", names]}, fields=["name", field], as_list=True))
+	if field != "company":
+		companies = _companies_of_names("Employee", list(filter(None, found.values())))
+		found = {name: companies.get(employee) for name, employee in found.items()}
+	return found
+
+
+def foreign_links(doc, allowed):
+	"""Links to records of another Company that the saved record does not have yet.
+
+	Functions of a record work with what the user hands in, for example the employees in the table of a payroll entry. What is saved
+	already stays, because an Employee can move to another Company later.
+	"""
+	links = _links(doc)
+	foreign = set()
+	for target in {target for target, _name in links}:
+		companies = _companies_of_names(target, [name for t, name in links if t == target])
+		foreign |= {(target, name) for name, company in companies.items() if company and company not in allowed}
+	if foreign and doc.name and frappe.db.exists(doc.doctype, doc.name):
+		foreign -= _links(frappe.get_doc(doc.doctype, doc.name))
+	return foreign
 
 
 def people_record_allowed(doc, allowed):
@@ -331,6 +385,7 @@ def file_query_conditions(user=None, doctype=None):
 	covered |= set(frappe.get_all("DocType", filters={"module": ["in", PEOPLE_MODULES]}, pluck="name"))
 	for table, parent in (("DocField", "parent"), ("Custom Field", "dt")):
 		covered |= set(frappe.get_all(table, filters={"fieldname": "employee", "options": "Employee"}, pluck=parent))
+	covered.add("Prepared Report")
 	names = ", ".join(frappe.db.escape(d, percent=False) for d in sorted(covered))
 	return f"ifnull(`tabFile`.`attached_to_doctype`, '') not in ({names})"
 

@@ -253,6 +253,78 @@ class TestRecords(SiteCase):
 				self.assertEqual(self.names(doctype), [p + "A"])
 				self.assertFalse(self.may_read(doctype, p + "B"))
 
+	def payroll_entry(self, *keys, **values):
+		"""As the Desk hands in a payroll entry that is not saved, with these employees in its table."""
+		return frappe.get_doc({
+			"doctype": "Payroll Entry", "company": A, "validate_attendance": 1, "start_date": "2026-01-01", "end_date": "2026-01-31",
+			"employees": [{"employee": f"ZZ-EMP-{key}"} for key in keys], **values,
+		})
+
+	def test_foreign_employee_in_the_table_of_a_payroll_entry(self):
+		from frappe.handler import run_doc_method
+
+		self.read_right("Payroll Entry")
+		for key in "AB":
+			frappe.db.set_value("Employee", f"ZZ-EMP-{key}", "date_of_joining", "2020-01-01")
+
+		def answer(*keys):
+			doc = {**self.payroll_entry(*keys).as_dict(), "name": "new-payroll-entry-1", "__islocal": 1}
+			frappe.set_user(USER)
+			request = EnvironBuilder(path="/api/method/run_doc_method", method="POST").get_request()
+			try:
+				with (
+					patch.object(frappe.local, "request", request, create=True),
+					patch.object(frappe.local, "response", frappe._dict(docs=[])),
+				):
+					run_doc_method("get_employees_with_unmarked_attendance", docs=frappe.as_json(doc))
+					return str(frappe.local.response)
+			finally:
+				frappe.set_user("Administrator")
+
+		self.assertIn("'employee': 'ZZ-EMP-A'", answer("A"))
+		self.assertRaises(frappe.PermissionError, answer, "B")
+		self.assertRaises(frappe.PermissionError, answer, "A", "B")
+
+	def test_a_saved_payroll_entry_stays_when_an_employee_moves(self):
+		self.read_right("Payroll Entry")
+		row("Payroll Entry", "ZZ-A", company=A)
+		row("Payroll Employee Detail", "ZZ-A1", parent="ZZ-A", parenttype="Payroll Entry", parentfield="employees", employee="ZZ-EMP-A", idx=1)
+		frappe.db.set_value("Employee", "ZZ-EMP-A", "company", B)
+		self.assertTrue(self.may_read("Payroll Entry", "ZZ-A"))
+		doc = frappe.get_doc("Payroll Entry", "ZZ-A")
+		doc.append("employees", {"employee": "ZZ-EMP-B"})
+		self.assertFalse(payroll_scope.has_permission(doc, "write", USER))
+
+	def test_links_to_foreign_records(self):
+		row("Employee", "ZZ-EMP-A2", first_name="Synthetic", company=A, status="Active")
+		for key, company in (("A", A), ("B", B)):
+			row("Salary Structure", f"ZZ-{key}", company=company)
+			row("Leave Application", f"ZZ-{key}", company=company, employee=f"ZZ-EMP-{key}")
+			own = {"company": A, "employee": "ZZ-EMP-A"}
+			for values in (
+				{"doctype": "Salary Slip", **own, "salary_structure": f"ZZ-{key}"},
+				{"doctype": "Additional Salary", **own, "ref_doctype": "Leave Application", "ref_docname": f"ZZ-{key}"},
+				{"doctype": "Employee", "company": A, "reports_to": f"ZZ-EMP-{key}"},
+				{"doctype": "Attendance", **own, "leave_application": f"ZZ-{key}"},
+				{"doctype": "Training Event", "company": A, "employees": [{"employee": f"ZZ-EMP-{key}"}]},
+				{"doctype": "Training Result", "employees": [{"employee": f"ZZ-EMP-{key}"}]},
+			):
+				with self.subTest(values["doctype"], key=key):
+					doc = frappe.get_doc(values)
+					hooks = (payroll_scope.has_permission, payroll_scope.people_has_permission)
+					allowed = all(hook(doc, "read", USER) for hook in hooks if hook is hooks[1] or doc.doctype in RECORD_DOCTYPES)
+					self.assertEqual(allowed, key == "A")
+
+	def test_every_payroll_role_is_limited(self):
+		for role in sorted(payroll_scope.PAYROLL_ROLES):
+			with self.subTest(role):
+				frappe.db.delete("Has Role", {"parent": USER})
+				self.role(role)
+				doc = frappe.get_doc("Employee", "ZZ-EMP-B")
+				self.assertFalse(payroll_scope.has_permission(doc, "read", USER))
+				self.assertIn(A, payroll_scope.query_conditions(USER, "Employee"))
+				self.assertNotIn(B, payroll_scope.query_conditions(USER, "Employee"))
+
 	def test_active_tax_directive_of_a_foreign_employee(self):
 		from za_local.sa_payroll.doctype.tax_directive.tax_directive import get_active_directive
 
@@ -483,6 +555,9 @@ class TestShares(SiteCase):
 		row("User Permission", "zz-scope-perm-b", user=USER, allow="Company", for_value=B, apply_to_all_doctypes=1)
 		self.forget()
 		self.assertRaises(frappe.PermissionError, frappe.delete_doc, "User Permission", self.permission.name)
+		doc = frappe.get_doc("User Permission", self.permission.name)
+		doc.for_value = B
+		self.assertRaises(frappe.PermissionError, payroll_scope.check_user_permission_change, doc)
 		frappe.db.delete("DocShare", {"user": USER})
 		frappe.delete_doc("User Permission", self.permission.name)
 		self.assertEqual(payroll_scope.allowed_companies(USER), [B])
@@ -491,10 +566,12 @@ class TestShares(SiteCase):
 		self.read_right("Employee Checkin")
 		self.read_right("Salary Slip")
 		row("File", "ZZ-loose", file_name="x", is_private=0)
+		row("File", "ZZ-stored", file_name="x", attached_to_doctype="Prepared Report", attached_to_name="ZZ", is_private=0)
 		for doctype in ("Employee Checkin", "Salary Slip"):
 			row(doctype, "ZZ-B", employee="ZZ-EMP-B", company=B)
 			row("File", f"ZZ-{doctype}", file_name=f"ZZ-{doctype}", attached_to_doctype=doctype, attached_to_name="ZZ-B", is_private=1)
 			row("File", f"ZZ-open-{doctype}", file_name="x", attached_to_doctype=doctype, attached_to_name="ZZ-B", is_private=0)
+			self.assertFalse(self.may_read("File", f"ZZ-{doctype}"))
 		self.assertEqual(self.names("File"), ["ZZ-loose"])
 
 	def test_other_records_are_shared_as_before(self):
@@ -822,3 +899,22 @@ class TestRecorder(SiteCase):
 		self.assertTrue(frappe.db.exists("Error Log", {"method": payroll_audit.NOT_RECORDED}))
 		for doctype in ("Error Log", "Activity Log", "Version", "Comment"):
 			self.assertNotIn(secret, str(frappe.get_all(doctype, fields=["*"], limit=20, order_by="creation desc")))
+
+	def test_nothing_can_be_written_at_all(self):
+		"""The Activity Log, the Error Log and the log file all fail. The save goes on, and the protected change stays undone."""
+		frappe.get_doc("User", USER).share_with_self()
+		real = frappe.get_doc
+
+		def get_doc(*args, **kwargs):
+			if args and isinstance(args[0], dict) and args[0].get("doctype") in ("Activity Log", "Error Log"):
+				raise OSError
+			return real(*args, **kwargs)
+
+		frappe.set_user(USER)
+		doc = frappe.get_doc("User", USER)
+		doc.login_after = 17
+		doc.bio = "changed"
+		with patch.object(frappe, "get_doc", get_doc), patch.object(frappe, "logger", side_effect=OSError):
+			doc.save()
+		frappe.set_user("Administrator")
+		self.assertEqual(frappe.db.get_value("User", USER, ["login_after", "bio"]), (0, "changed"))
