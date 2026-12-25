@@ -461,6 +461,42 @@ class TestShares(SiteCase):
 				with self.subTest(f"{doctype} {target}"):
 					self.assertRaises(frappe.PermissionError, self.share, doctype, name, **target)
 
+	def test_shares_of_records_about_people(self):
+		approver = "zz-approver@example.invalid"
+		row("User", approver, email=approver, first_name="Synthetic", enabled=1, user_type="System User")
+		for key, company in (("A", A), ("B", B)):
+			for doctype in ("Leave Application", "Employee Checkin"):
+				row(doctype, f"ZZ-{key}", employee=f"ZZ-EMP-{key}", company=company)
+		for doctype in ("Leave Application", "Employee Checkin"):
+			with self.subTest(doctype):
+				self.share(doctype, "ZZ-A", user=USER)
+				self.share(doctype, "ZZ-B", user=approver)
+				self.assertRaises(frappe.PermissionError, self.share, doctype, "ZZ-B", user=USER)
+				self.assertRaises(frappe.PermissionError, self.share, doctype, "ZZ-A", everyone=1)
+				self.assertFalse(self.may_read(doctype, "ZZ-B"))
+		# the approver of Company B gets a payroll role for Company A
+		row("User Permission", "zz-approver-perm", user=approver, allow="Company", for_value=A, apply_to_all_doctypes=1)
+		doc = frappe.get_doc("User", approver)
+		doc.append("roles", {"role": "HR User"})
+		self.assertRaises(frappe.PermissionError, doc.save)
+		# the payroll user changes from Company A to Company B
+		row("User Permission", "zz-scope-perm-b", user=USER, allow="Company", for_value=B, apply_to_all_doctypes=1)
+		self.forget()
+		self.assertRaises(frappe.PermissionError, frappe.delete_doc, "User Permission", self.permission.name)
+		frappe.db.delete("DocShare", {"user": USER})
+		frappe.delete_doc("User Permission", self.permission.name)
+		self.assertEqual(payroll_scope.allowed_companies(USER), [B])
+
+	def test_names_of_files_on_foreign_records(self):
+		self.read_right("Employee Checkin")
+		self.read_right("Salary Slip")
+		row("File", "ZZ-loose", file_name="x", is_private=0)
+		for doctype in ("Employee Checkin", "Salary Slip"):
+			row(doctype, "ZZ-B", employee="ZZ-EMP-B", company=B)
+			row("File", f"ZZ-{doctype}", file_name=f"ZZ-{doctype}", attached_to_doctype=doctype, attached_to_name="ZZ-B", is_private=1)
+			row("File", f"ZZ-open-{doctype}", file_name="x", attached_to_doctype=doctype, attached_to_name="ZZ-B", is_private=0)
+		self.assertEqual(self.names("File"), ["ZZ-loose"])
+
 	def test_other_records_are_shared_as_before(self):
 		row("ToDo", "ZZ-T", description="x")
 		self.assertTrue(self.share("ToDo", "ZZ-T", user=USER).name)
@@ -614,6 +650,69 @@ class TestReports(SiteCase):
 					self.assertRaises(frappe.PermissionError, doc.run_method, "validate")
 				else:
 					payroll_scope.check_mailed_report(doc)
+
+	def people_reports(self):
+		"""Every report about employees that has its own query."""
+		for name in frappe.get_all("Report", filters={"report_type": ["!=", "Report Builder"], "disabled": 0}, pluck="name"):
+			if payroll_scope._is_people_report_name(name, run=True) and not payroll_scope._is_payroll_report_name(name):
+				yield name
+
+	def test_reports_about_employees(self):
+		found = set(self.people_reports())
+		self.assertTrue({"Monthly Attendance Sheet", "Employee Leave Balance", "Appraisal Overview", "Daily Timesheet Summary"} <= found)
+		self.assertFalse(found & {"General Ledger", "Trial Balance", "Accounts Receivable", "Accounts Payable", "Employee Information"})
+		for name in sorted(found):
+			with self.subTest(name):
+				report = frappe.get_doc("Report", name)
+				frappe.set_user(USER)
+				for company in (A, B, None):
+					self.assertRaises(frappe.PermissionError, run, name, filters={"company": company})
+				frappe.set_user("Administrator")
+				self.assertRaises(frappe.PermissionError, report.get_data, user=USER, filters={"company": B})
+				stored = SimpleNamespace(report_name=name)
+				self.assertFalse(payroll_scope.prepared_report_has_permission(stored, "read", USER))
+				self.assertTrue(payroll_scope.prepared_report_has_permission(stored, "read", "Administrator"))
+
+	def test_a_written_report_about_employees_and_its_copy(self):
+		self.report("select name as `Name:Data:120` from `tabEmployee` where name like 'ZZ-%%'")
+		frappe.db.set_value("Report", QUERY_REPORT, {"ref_doctype": "Employee", "module": "Setup"})
+		frappe.clear_document_cache("Report", QUERY_REPORT)
+		self.assertRaises(frappe.PermissionError, self.run_as_user)
+		self.copy_of(QUERY_REPORT)
+		frappe.set_user(USER)
+		self.assertRaises(frappe.PermissionError, run, "ZZ Copy", filters={})
+		frappe.set_user("Administrator")
+		self.assertEqual(len(run(QUERY_REPORT, filters={})["result"]), 2)
+
+	def test_report_about_employees_mailed_with_the_rights_of_another_user(self):
+		other = "zz-other@example.invalid"
+		row("User", other, email=other, first_name="Synthetic", enabled=1, user_type="System User")
+		for name in ("Employee Information", "Monthly Attendance Sheet", "General Ledger"):
+			with self.subTest(name):
+				doc = SimpleNamespace(report=name, user=other)
+				frappe.set_user(USER)
+				if name == "General Ledger":
+					payroll_scope.check_mailed_report(doc)
+				else:
+					self.assertRaises(frappe.PermissionError, payroll_scope.check_mailed_report, doc)
+				doc.user = USER
+				payroll_scope.check_mailed_report(doc)
+				frappe.set_user("Administrator")
+
+	def test_rows_inside_a_foreign_salary_slip(self):
+		from frappe.desk import reportview
+
+		for key in "AB":
+			row("Salary Detail", f"ZZ-{key}", parent=f"ZZ-{key}", parenttype="Salary Slip", parentfield="earnings", amount=1, idx=1)
+		frappe.set_user(USER)
+		found = frappe.get_list("Salary Detail", parent_doctype="Salary Slip", fields=["name", "parent"], limit=0)
+		self.assertEqual({r.name for r in found if r.name.startswith("ZZ-")}, {"ZZ-A"})
+		fields = '["`tabSalary Detail`.`name`", "`tabSalary Detail`.`parent`"]'
+		form = {"doctype": "Salary Detail", "parent_doctype": "Salary Slip", "fields": fields, "start": 0, "page_length": 500}
+		with patch.object(frappe.local, "form_dict", frappe._dict(form)):
+			found = str(reportview.get())
+		self.assertIn("ZZ-A", found)
+		self.assertNotIn("ZZ-B", found)
 
 	def test_switched_off_and_prepared_reports(self):
 		frappe.set_user(USER)

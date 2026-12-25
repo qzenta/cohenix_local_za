@@ -10,22 +10,27 @@ pass by the record permissions. Five parts close that. Every part can only refus
 2. Records. For the DocTypes in RECORD_DOCTYPES (payroll_release.py) a payroll user is refused every record of another Company and every
    record without a Company, and with no Company permission gets no record at all. Payroll records cannot be shared, because a share would
    pass by these checks. EMP501 Reconciliation keeps its own rule for shares (emp501_company_scope.py).
-   Other records about people (leave, attendance, claims and so on) of another Company are refused to a payroll user as well.
+   Other records about people (leave, attendance, claims and so on) of another Company are refused to a payroll user as well. They can be
+   shared, because HRMS shares them with an approver, but not with everyone and not with a payroll user who may not use their Company.
 3. Reports. A payroll report runs only if it is switched on (payroll_release.py) and only for one Company that the user may use:
    - no Company permission: refused;
    - a Company outside the user's Company permissions, or a Company filter that is not one plain name: refused;
    - no Company asked for: the user's only Company is filled in, and with more than one the user must choose;
-   - an e-mailed report runs with the rights of the user that it names, and only Administrator may name another user than himself;
+   - an e-mailed report runs with the rights of the user that it names, and only Administrator may name another user than himself. This
+     holds for reports about employees too;
    - a result row of another Company or with no Company, or a result without a Company column: the whole answer is refused.
    The checks sit in the Report class, so every caller passes them: the report page, the API, export, dashboards and e-mailed reports.
    Payroll reports are never stored as prepared reports, because a stored result would outlive a change of the user's Company.
+   Reports about employees that have their own query (leave, attendance, employment equity and so on) do not ask for the record
+   permissions. They are switched off for payroll users. Reports made with the Report Builder do ask, and stay.
 4. Switched-off DocTypes. Records are refused and lists are empty for everyone except Administrator.
 5. Functions of HRMS that ask for no permission (OPEN_FUNCTIONS). They are replaced by ones that do, for search boxes and for direct calls.
 
 A Company permission counts only if it applies to all DocTypes. The only exempt account is Administrator, and a switched-off report is
 refused to Administrator too.
 Limits: code that is run on the server with permissions ignored passes by, and so does a direct database change. A share that was saved
-before this control was installed still counts, so there must be none (payroll_shares). The framework asks no hook when it is asked about a
+before this control was installed still counts, so there must be none (payroll_shares). So does the share of a record whose Company changes
+later. The framework asks no hook when it is asked about a
 DocType as a whole, so a menu or a button can still show for a switched-off DocType. Its records stay refused. A report that a developer or
 a Script Manager writes is trusted code: it is only known as a payroll report by its module, its DocType or the lists in payroll_release.py.
 The list and report views of a DocType in the Desk are not reports in this sense. They need the report or export right of the role on that
@@ -130,12 +135,12 @@ def has_company(user, but_not=None):
 	return bool(frappe.db.exists("User Permission", f))
 
 
-def allowed_companies(user):
+def allowed_companies(user, but_not=""):
 	return sorted(
 		set(
 			frappe.get_all(
 				"User Permission",
-				filters={"user": user, **FOR_ALL},
+				filters={"user": user, "name": ["!=", but_not], **FOR_ALL},
 				pluck="for_value",
 			)
 		)
@@ -166,6 +171,8 @@ def check_user(doc, method=None):
 			frappe.PermissionError,
 			title=_("Company permission missing"),
 		)
+	if held and not held_and_active(doc.name):
+		_check_shares(doc.name, allowed_companies(doc.name))
 
 
 def _refuse_removal(user):
@@ -191,11 +198,15 @@ def check_user_permission_change(doc, method=None):
 	)
 	if not still and not has_company(old.user, but_not=doc.name):
 		_refuse_removal(old.user)
+	_check_shares(old.user, allowed_companies(old.user, but_not=doc.name) + ([doc.for_value] if still else []))
 
 
 def check_user_permission_removal(doc, method=None):
-	if doc.allow == "Company" and held_and_active(doc.user) and not has_company(doc.user, but_not=doc.name):
+	if doc.allow != "Company" or not held_and_active(doc.user):
+		return
+	if not has_company(doc.user, but_not=doc.name):
 		_refuse_removal(doc.user)
+	_check_shares(doc.user, allowed_companies(doc.user, but_not=doc.name))
 
 
 # ---------------------------------------------------------------------------
@@ -262,7 +273,7 @@ def people_fields(doctype):
 	employee = [
 		df.fieldname
 		for df in meta.get("fields", {"fieldtype": "Link", "options": "Employee"})
-		if df.fieldname == "employee" or (df.reqd and meta.module in PEOPLE_MODULES)
+		if df.fieldname == "employee" or meta.module in PEOPLE_MODULES
 	]
 	if meta.module not in PEOPLE_MODULES and "employee" not in employee:
 		return False, []
@@ -273,8 +284,10 @@ def people_fields(doctype):
 def people_has_permission(doc, ptype=None, user=None):
 	"""has_permission hook for every DocType. Refuses a payroll user a record about people of a Company the user may not use."""
 	user = user or frappe.session.user
-	if not scoped(user):
-		return True
+	return not scoped(user) or people_record_allowed(doc, allowed_companies(user))
+
+
+def people_record_allowed(doc, allowed):
 	company, employee = people_fields(doc.doctype)
 	if not (company or employee):
 		return True
@@ -285,7 +298,7 @@ def people_has_permission(doc, ptype=None, user=None):
 	for values in filter(None, (saved, doc)):
 		found |= {values.get("company")} if company else set()
 		found |= {frappe.db.get_value("Employee", values.get(field), "company") for field in employee if values.get(field)}
-	return found - {None, ""} <= set(allowed_companies(user))
+	return found - {None, ""} <= set(allowed)
 
 
 def people_query_conditions(user=None, doctype=None):
@@ -306,6 +319,22 @@ def people_query_conditions(user=None, doctype=None):
 	return " and ".join(conditions)
 
 
+def file_query_conditions(user=None, doctype=None):
+	"""permission_query_conditions hook for File. The list shows the names of files that are attached to records the user may not open.
+
+	Files on payroll records and records about people are left out of the list. They stay visible on the record itself.
+	"""
+	user = user or frappe.session.user
+	if not scoped(user):
+		return ""
+	covered = {*RECORD_DOCTYPES, *DISABLED_DOCTYPES}
+	covered |= set(frappe.get_all("DocType", filters={"module": ["in", PEOPLE_MODULES]}, pluck="name"))
+	for table, parent in (("DocField", "parent"), ("Custom Field", "dt")):
+		covered |= set(frappe.get_all(table, filters={"fieldname": "employee", "options": "Employee"}, pluck=parent))
+	names = ", ".join(frappe.db.escape(d, percent=False) for d in sorted(covered))
+	return f"ifnull(`tabFile`.`attached_to_doctype`, '') not in ({names})"
+
+
 def _no_share(doctype, name):
 	if doctype == "EMP501 Reconciliation":
 		return False
@@ -321,12 +350,51 @@ def check_share(doc, method=None):
 	"""doc_events validate hook for DocShare. The framework gives a shared record without asking the checks above."""
 	if _no_share(doc.share_doctype, doc.share_name):
 		frappe.throw(_("Payroll records cannot be shared."), frappe.PermissionError, title=_("Share refused"))
+	if _foreign_share(doc):
+		frappe.throw(
+			_("This record is about people of a Company that the other user may not use. It cannot be shared with that user or with everyone."),
+			frappe.PermissionError,
+			title=_("Share refused"),
+		)
+
+
+def _foreign_share(share, allowed=None):
+	"""A share of a record about people that would pass by the Company of a payroll user.
+
+	Other shares stay possible, because HRMS shares a leave application or a claim with its approver. allowed is given when the roles or the
+	Companies of the user are about to change.
+	"""
+	if not any(people_fields(share.share_doctype)):
+		return False
+	if share.everyone:
+		return True
+	if allowed is None:
+		if not scoped(share.user):
+			return False
+		allowed = allowed_companies(share.user)
+	if not frappe.db.exists(share.share_doctype, share.share_name):
+		return False
+	return not people_record_allowed(frappe.get_doc(share.share_doctype, share.share_name), allowed)
+
+
+def _check_shares(user, allowed):
+	"""Before a user gets a payroll role or loses a Company: what was shared with the user before must fit."""
+	fields = ["name", "user", "everyone", "share_doctype", "share_name"]
+	for share in frappe.get_all("DocShare", filters={"user": user}, fields=fields):
+		if _no_share(share.share_doctype, share.share_name) or _foreign_share(share, allowed):
+			frappe.throw(
+				_("{0} {1} is shared with {2}, who may not use its Company. Remove that share first.").format(
+					share.share_doctype, share.share_name, user
+				),
+				frappe.PermissionError,
+				title=_("Shared record"),
+			)
 
 
 def payroll_shares():
-	"""Names of the saved shares of payroll records. Must be empty before the control is relied on."""
-	rows = frappe.get_all("DocShare", fields=["name", "share_doctype", "share_name"])
-	return [r.name for r in rows if _no_share(r.share_doctype, r.share_name)]
+	"""Names of the saved shares that check_share would refuse. Must be empty before the control is relied on."""
+	rows = frappe.get_all("DocShare", fields=["name", "user", "everyone", "share_doctype", "share_name"])
+	return [r.name for r in rows if _no_share(r.share_doctype, r.share_name) or _foreign_share(r)]
 
 
 def disabled_has_permission(doc, ptype=None, user=None):
@@ -381,7 +449,14 @@ class PayrollReportScope:
 			self.reference_report and _is_payroll_report_name(self.reference_report)
 		)
 
+	def _refuse_people_report(self, *users):
+		if self._payroll:
+			return  # these have their own rule
+		if any(scoped(user) for user in users if user) and _is_people_report_name(self.name, run=True):
+			_deny(_("The report {0} is about employees and is switched off for users with a payroll role.").format(self.name))
+
 	def is_permitted(self):
+		self._refuse_people_report(frappe.session.user)
 		if self._payroll:
 			check_enabled(self)
 			if frappe.session.user not in BREAK_GLASS and not allowed_companies(frappe.session.user):
@@ -397,6 +472,7 @@ class PayrollReportScope:
 		return self._scoped(super().execute_query_report, filters)
 
 	def _scoped(self, run, filters):
+		self._refuse_people_report(frappe.session.user, frappe.flags.payroll_report_user)
 		if not self._payroll:
 			return run(filters)
 		check_enabled(self)
@@ -443,11 +519,32 @@ def _is_payroll_report_name(name):
 	return False
 
 
+def _is_people_report_name(name, run=False):
+	"""True for a report about employees. With run=True only for reports with their own query, which do not ask for the record permissions."""
+	seen = set()
+	while name and name not in seen:
+		seen.add(name)
+		row = frappe.db.get_value("Report", name, ["module", "ref_doctype", "report_type", "reference_report"], as_dict=True)
+		if not row:
+			return False
+		if not (run and row.report_type == "Report Builder") and (
+			row.module in PEOPLE_MODULES
+			or row.ref_doctype in RECORD_DOCTYPES
+			or frappe.db.get_value("DocType", row.ref_doctype, "module") in PEOPLE_MODULES
+			or (row.ref_doctype and any(people_fields(row.ref_doctype)))
+		):
+			return True
+		name = row.reference_report
+	return False
+
+
 def check_mailed_report(doc, method=None):
 	"""doc_events validate hook for Auto Email Report. Such a report runs with the rights of the user that it names."""
 	user = frappe.session.user
-	if user not in BREAK_GLASS and doc.user != user and _is_payroll_report_name(doc.report):
-		_deny(_("A payroll report can only be e-mailed with your own rights. Set the user of this record to yourself."))
+	if user in BREAK_GLASS or doc.user == user:
+		return
+	if _is_payroll_report_name(doc.report) or _is_people_report_name(doc.report):
+		_deny(_("This report can only be e-mailed with your own rights. Set the user of this record to yourself."))
 
 
 def check_prepared_report(doc, method=None):
@@ -456,7 +553,10 @@ def check_prepared_report(doc, method=None):
 
 
 def prepared_report_has_permission(doc, ptype=None, user=None):
-	return (user or frappe.session.user) in BREAK_GLASS or not _is_payroll_report_name(doc.report_name)
+	user = user or frappe.session.user
+	if user in BREAK_GLASS:
+		return True
+	return not (_is_payroll_report_name(doc.report_name) or (scoped(user) and _is_people_report_name(doc.report_name)))
 
 
 # ---------------------------------------------------------------------------
