@@ -14,6 +14,11 @@ OTHER_PAYROLL_REPORTS = ("Project Profitability", "Eea2 Income Differentials")
 
 ENABLED_REPORTS = ("Salary Register", "EMP201 Report")
 
+# Accounting reports that list the names of all records of the DocType that is asked for as the party type, without asking for permission.
+# A payroll user may run them only for these party types, not for employees or payroll records.
+PARTY_LIST_REPORTS = ("Trial Balance for Party",)
+OPEN_PARTY_TYPES = ("Customer", "Supplier", "Shareholder")
+
 ENABLED_DOCTYPES = (
 	"Additional Salary",
 	"Income Tax Slab",

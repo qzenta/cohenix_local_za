@@ -27,6 +27,8 @@ pass by the record permissions. Five parts close that. Every part can only refus
    Payroll reports are never stored as prepared reports, because a stored result would outlive a change of the user's Company.
    Reports about employees that have their own query (leave, attendance, employment equity and so on) do not ask for the record
    permissions. They are switched off for payroll users. Reports made with the Report Builder do ask, and stay.
+   An accounting report that lists every record of a chosen party type (PARTY_LIST_REPORTS) is refused to payroll users for employees and
+   for every other type that is not in OPEN_PARTY_TYPES.
 4. Switched-off DocTypes. Records are refused and lists are empty for everyone except Administrator.
 5. Functions of HRMS and Frappe that ask for no permission (OPEN_FUNCTIONS). They are replaced by ones that do, for search boxes and for direct calls.
 
@@ -53,7 +55,9 @@ from za_local.payroll_release import (
 	ENABLED_DOCTYPES,
 	ENABLED_REPORTS,
 	OPEN_FUNCTIONS,
+	OPEN_PARTY_TYPES,
 	OTHER_PAYROLL_REPORTS,
+	PARTY_LIST_REPORTS,
 	PAYROLL_MODULES,
 	PEOPLE_MODULES,
 	RECORD_DOCTYPES,
@@ -614,6 +618,15 @@ class PayrollReportScope:
 		if any(scoped(user) for user in users if user) and _is_people_report_name(self.name, run=True):
 			_deny(_("The report {0} is about employees and is switched off for users with a payroll role.").format(self.name))
 
+	def _refuse_party_list(self, filters, *users):
+		if self.name not in PARTY_LIST_REPORTS or not any(scoped(user) for user in users if user):
+			return
+		if isinstance(filters, str):
+			filters = json.loads(filters or "{}")
+		party_type = filters.get("party_type") if isinstance(filters, dict) else None
+		if not isinstance(party_type, str) or party_type not in OPEN_PARTY_TYPES:
+			_deny(_("With a payroll role you may run the report {0} only for {1}.").format(self.name, ", ".join(OPEN_PARTY_TYPES)))
+
 	def is_permitted(self):
 		self._refuse_people_report(frappe.session.user)
 		if self._payroll:
@@ -632,6 +645,7 @@ class PayrollReportScope:
 
 	def _scoped(self, run, filters):
 		self._refuse_people_report(frappe.session.user, frappe.flags.payroll_report_user)
+		self._refuse_party_list(filters, frappe.session.user, frappe.flags.payroll_report_user)
 		if not self._payroll:
 			return run(filters)
 		check_enabled(self)
@@ -697,12 +711,23 @@ def _is_people_report_name(name, run=False):
 	return False
 
 
+def _is_party_list(name):
+	"""One of PARTY_LIST_REPORTS or a saved copy of it."""
+	seen = set()
+	while name and name not in seen:
+		if name in PARTY_LIST_REPORTS:
+			return True
+		seen.add(name)
+		name = frappe.db.get_value("Report", name, "reference_report")
+	return False
+
+
 def check_mailed_report(doc, method=None):
 	"""doc_events validate hook for Auto Email Report. Such a report runs with the rights of the user that it names."""
 	user = frappe.session.user
 	if user in BREAK_GLASS or doc.user == user:
 		return
-	if _is_payroll_report_name(doc.report) or _is_people_report_name(doc.report):
+	if _is_payroll_report_name(doc.report) or _is_people_report_name(doc.report) or (scoped(user) and _is_party_list(doc.report)):
 		_deny(_("This report can only be e-mailed with your own rights. Set the user of this record to yourself."))
 
 

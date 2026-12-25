@@ -893,6 +893,38 @@ class TestReports(SiteCase):
 				self.assertFalse(payroll_scope.prepared_report_has_permission(stored, "read", USER))
 				self.assertTrue(payroll_scope.prepared_report_has_permission(stored, "read", "Administrator"))
 
+	def test_accounting_report_that_lists_every_record_of_a_party_type(self):
+		"""It would give the numbers and names of the employees of every Company, and the numbers of any other record."""
+		name = "Trial Balance for Party"
+		user = "zz-accounts@example.invalid"
+		row("User", user, email=user, first_name="Synthetic", enabled=1, user_type="System User")
+		row("Has Role", "zz-role-accounts", parent=user, parenttype="User", parentfield="roles", role="Accounts Manager")
+		row("User Permission", "zz-accounts-perm", user=user, allow="Company", for_value=A, apply_to_all_doctypes=1)
+		row("Fiscal Year", "ZZ-2026", year="ZZ-2026", year_start_date="2026-01-01", year_end_date="2026-12-31")
+		period = {"company": A, "fiscal_year": "ZZ-2026", "from_date": "2026-01-01", "to_date": "2026-12-31", "show_zero_values": 1}
+		self.copy_of(name)
+		self.addCleanup(frappe.set_user, "Administrator")
+		for party_type in ("Employee", " Employee", "employee", ["Employee"], "Salary Slip", "User", None):
+			for report in (name, "ZZ Copy"):
+				with self.subTest(f"{report} {party_type}"):
+					frappe.set_user(user)
+					filters = {**period, "party_type": party_type}
+					self.assertRaises(frappe.PermissionError, run, report, filters=dict(filters))
+					self.assertRaises(frappe.PermissionError, run, report, filters=frappe.as_json(filters))
+					frappe.set_user("Administrator")
+					self.assertRaises(frappe.PermissionError, frappe.get_doc("Report", name).get_data, user=user, filters=dict(filters))
+		frappe.set_user(user)
+		self.assertTrue(run(name, filters={**period, "party_type": "Customer"})["result"])
+		for report, other, refused in ((name, "Administrator", True), ("ZZ Copy", "Administrator", True), (name, user, False), ("General Ledger", "Administrator", False)):
+			with self.subTest(f"mailed {report} {other}"):
+				doc = SimpleNamespace(report=report, user=other)
+				if refused:
+					self.assertRaises(frappe.PermissionError, payroll_scope.check_mailed_report, doc)
+				else:
+					payroll_scope.check_mailed_report(doc)
+		frappe.set_user("Administrator")
+		self.assertIn("ZZ-EMP-B", str(run(name, filters={**period, "party_type": "Employee"})["result"]))
+
 	def test_a_written_report_about_employees_and_its_copy(self):
 		self.report("select name as `Name:Data:120` from `tabEmployee` where name like 'ZZ-%%'")
 		frappe.db.set_value("Report", QUERY_REPORT, {"ref_doctype": "Employee", "module": "Setup"})
