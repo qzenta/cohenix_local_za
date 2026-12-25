@@ -1,7 +1,8 @@
 """What is switched on for the first live payroll. TEST LIST for mb-f.localhost only, not an approved production list.
 
 Everything else in the payroll modules is switched off by za_local.payroll_scope, on the server, for every user of the Desk and the API:
-- a payroll report that is not in ENABLED_REPORTS cannot be run, exported, printed, prepared or read, also not through a saved copy of it;
+- a payroll report that is not in ENABLED_REPORTS cannot be run, exported, printed, prepared or read, also not through a saved copy of it.
+  A saved copy of an enabled report can be opened in the Desk, where it runs the enabled report itself. It cannot be e-mailed;
 - a DocType in DISABLED_DOCTYPES cannot be opened, created, changed, listed, counted or searched. Administrator (named break-glass account) is exempt here.
 Payroll code that reads these tables itself is not affected.
 """

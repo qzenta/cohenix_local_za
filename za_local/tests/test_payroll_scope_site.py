@@ -11,6 +11,7 @@ from unittest.mock import patch
 import frappe
 from frappe.desk.query_report import run
 from frappe.utils import add_to_date, now_datetime
+from werkzeug.test import EnvironBuilder
 
 from za_local import payroll_audit, payroll_scope
 from za_local.payroll_release import (
@@ -197,7 +198,55 @@ class TestRecords(SiteCase):
 		self.assertIsNone(get_active_directive("ZZ-EMP-B", "2026-06-01"))
 
 
+class TestRequests(SiteCase):
+	OPEN_SEARCH = "hrms.payroll.doctype.payroll_entry.payroll_entry.get_payroll_entries_for_jv"
+
+	def ask(self, method, user=USER, **values):
+		"""As the framework handles a request: the before_request hooks, then the function that the name leads to."""
+		frappe.set_user(user)
+		try:
+			request = EnvironBuilder(path="/api/method/" + method, method="POST").get_request()
+			with (
+				patch.object(frappe.local, "request", request, create=True),
+				patch.object(frappe.local, "form_dict", frappe._dict(values)),
+			):
+				for hook in frappe.get_hooks("before_request"):
+					frappe.get_attr(hook)()
+				form = {k: v for k, v in frappe.local.form_dict.items() if k != "cmd"}
+				return frappe.call(frappe.override_whitelisted_method(method), **form)
+		finally:
+			frappe.set_user("Administrator")
+
+	def search(self, **values):
+		found = self.ask("frappe.desk.search.search_link", doctype="Payroll Entry", query=self.OPEN_SEARCH, page_length=50, **values)
+		return sorted(r["value"] for r in found if r["value"].startswith("ZZ-"))
+
+	def test_search_for_payroll_entries(self):
+		for key, company in (("A", A), ("B", B)):
+			row("Payroll Entry", f"ZZ-{key}", company=company, docstatus=1)
+		own = {"doctype": "Payroll Entry", "start": 0, "page_len": 50, "filters": {}}
+		self.assertEqual(self.search(txt="ZZ-", user="Administrator"), ["ZZ-A", "ZZ-B"])
+		plain = "zz-plain@example.invalid"
+		row("User", plain, email=plain, first_name="Synthetic", enabled=1, user_type="System User")
+		self.assertEqual(self.search(txt="ZZ-", user=plain), [])
+		self.read_right("Payroll Entry")
+		self.assertEqual(self.search(txt="ZZ-"), ["ZZ-A"])
+		self.assertEqual(self.search(txt=B, searchfield="company"), [])
+		direct = self.ask(self.OPEN_SEARCH, txt="ZZ-", searchfield="name", **own)
+		self.assertEqual([r[0] for r in direct], ["ZZ-A"])
+
+
 class TestGivingAccess(SiteCase):
+	def test_bulk_removal_leaves_no_access(self):
+		"""The framework deletes the rows without asking a hook."""
+		from frappe.core.doctype.user_permission.user_permission import clear_user_permissions
+
+		self.role("System Manager")
+		clear_user_permissions(USER, "Company")
+		self.forget()
+		self.assertEqual(self.names("Employee"), [])
+		self.assertFalse(self.may_read("Employee", "ZZ-EMP-A"))
+
 	def test_role_through_a_real_save(self):
 		frappe.db.delete("User Permission", {"name": self.permission.name})
 		doc = frappe.get_doc("User", USER)
@@ -288,6 +337,39 @@ class TestReports(SiteCase):
 		self.assertRaises(frappe.PermissionError, report.get_data, user=USER, filters={})
 		self.assertIsNone(frappe.flags.payroll_report_user)
 		self.assertEqual(len(report.get_data(user="Administrator", filters={})[1]), 2)
+
+	def test_real_salary_register(self):
+		filters = {"from_date": "2026-01-01", "to_date": "2026-12-31", "docstatus": "Submitted"}
+		frappe.db.set_value(
+			"Salary Slip", {"name": ["like", "ZZ-%"]},
+			{"docstatus": 1, "start_date": "2026-12-01", "end_date": "2026-12-31", "currency": "ZAR", "exchange_rate": 1},
+		)
+
+		def companies(**asked):
+			frappe.set_user(USER)
+			try:
+				rows = run("Salary Register", filters={**filters, **asked})["result"]
+			finally:
+				frappe.set_user("Administrator")
+			return sorted({r["company"] for r in rows if isinstance(r, dict) and r.get("company")})
+
+		self.assertEqual(companies(), [A])
+		self.assertRaises(frappe.PermissionError, companies, company=B)
+		row("User Permission", "zz-scope-perm-b", user=USER, allow="Company", for_value=B, apply_to_all_doctypes=1)
+		self.forget()
+		self.assertRaises(frappe.PermissionError, companies)
+		self.assertEqual(companies(company=B), [B])
+		self.assertEqual(self.names("Salary Slip"), ["ZZ-A", "ZZ-B"])
+
+	def test_report_view_in_the_desk(self):
+		from frappe.desk import reportview
+
+		form = {"doctype": "Salary Slip", "fields": '["name", "company"]', "start": 0, "page_length": 50}
+		frappe.set_user(USER)
+		with patch.object(frappe.local, "form_dict", frappe._dict(form)):
+			self.assertNotIn(B, str(reportview.get()))
+		with patch.object(frappe.local, "form_dict", frappe._dict(form)):
+			self.assertIn(A, str(reportview.get()))
 
 	def copy_of(self, report):
 		frappe.db.delete("Report", {"name": "ZZ Copy"})
@@ -384,6 +466,17 @@ class TestRecorder(SiteCase):
 		)
 		self.assertEqual([r.subject for r in rows], [f"{payroll_audit.PROTECTED_FIELDS}: roles"])
 		self.assertNotIn("System Manager", str(rows))
+
+	def test_protected_number_in_a_real_save(self):
+		frappe.get_doc("User", USER).share_with_self()
+		frappe.set_user(USER)
+		doc = frappe.get_doc("User", USER)
+		doc.login_after = 17
+		doc.save()
+		frappe.set_user("Administrator")
+		self.assertFalse(frappe.db.get_value("User", USER, "login_after"))
+		rows = frappe.get_all("Activity Log", filters={"user": USER, "reference_name": USER}, pluck="subject")
+		self.assertEqual(rows, [f"{payroll_audit.PROTECTED_FIELDS}: login_after"])
 
 	def test_unfinished_sign_in_in_the_real_database(self):
 		manager = "zz-manager@example.invalid"

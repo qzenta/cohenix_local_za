@@ -3,7 +3,7 @@
 TEST IMPLEMENTATION for mb-f.localhost only (Governance ruling of 24 Dec 2026, CS-5). Not merged, not released.
 
 At the pinned Frappe version a user with no User Permission at all is not restricted to any Company, and reports that read tables directly
-pass by the record permissions. Four parts close that. Every part can only refuse.
+pass by the record permissions. Five parts close that. Every part can only refuse.
 
 1. Giving access. Saving an enabled User is refused if it would hold a payroll role without a Company permission. Removing or narrowing the
    last Company permission is refused while such a role is held. A disabled account may be saved, enabling it again is checked.
@@ -19,6 +19,7 @@ pass by the record permissions. Four parts close that. Every part can only refus
    The checks sit in the Report class, so every caller passes them: the report page, the API, export, dashboards and e-mailed reports.
    Payroll reports are never stored as prepared reports, because a stored result would outlive a change of the user's Company.
 4. Switched-off DocTypes. Records are refused and lists are empty for everyone except Administrator.
+5. One search of HRMS. It finds payroll entries for a journal entry and asks for no permission. It is replaced by one that does.
 
 A Company permission counts only if it applies to all DocTypes. The only exempt account is Administrator, and a switched-off report is
 refused to Administrator too.
@@ -26,6 +27,8 @@ Limits: code that is run on the server with permissions ignored passes by, and s
 before this control was installed still counts, so there must be none (payroll_shares). The framework asks no hook when it is asked about a
 DocType as a whole, so a menu or a button can still show for a switched-off DocType. Its records stay refused. A report that a developer or
 a Script Manager writes is trusted code: it is only known as a payroll report by its module, its DocType or the lists in payroll_release.py.
+The list and report views of a DocType in the Desk are not reports in this sense. They need the report or export right of the role on that
+DocType and pass part 2 and part 4. The framework can remove User Permissions in bulk without asking part 1; the user is then refused by 2 and 3.
 """
 
 import json
@@ -399,3 +402,39 @@ def check_prepared_report(doc, method=None):
 
 def prepared_report_has_permission(doc, ptype=None, user=None):
 	return (user or frappe.session.user) in BREAK_GLASS or not _is_payroll_report_name(doc.report_name)
+
+
+# ---------------------------------------------------------------------------
+# The search for payroll entries in a journal entry
+# ---------------------------------------------------------------------------
+
+OPEN_SEARCH = "hrms.payroll.doctype.payroll_entry.payroll_entry.get_payroll_entries_for_jv"
+
+
+def close_open_search():
+	"""before_request hook. The search box of a journal entry sends the name of the HRMS function as a value.
+
+	A request that calls the function itself is covered by override_whitelisted_methods in hooks.py.
+	"""
+	form = frappe.local.form_dict or {}
+	if form.get("query") == OPEN_SEARCH:
+		form["query"] = "za_local.payroll_scope.payroll_entries_for_journal"
+
+
+@frappe.whitelist()
+@frappe.validate_and_sanitize_search_inputs
+def payroll_entries_for_journal(
+	doctype: str, txt: str, searchfield: str, start: int, page_len: int, filters: dict | None = None
+) -> list:
+	"""The search of HRMS (OPEN_SEARCH) with the permissions of the user."""
+	if not frappe.has_permission("Payroll Entry", "read"):
+		return []
+	used = frappe.get_all("Journal Entry Account", {"reference_type": "Payroll Entry"}, pluck="reference_name")
+	return frappe.get_list(
+		"Payroll Entry",
+		filters=[["docstatus", "=", 1], ["name", "not in", used or [""]], [searchfield, "like", f"%{txt}%"]],
+		order_by="name",
+		limit_start=start,
+		limit_page_length=page_len,
+		as_list=True,
+	)

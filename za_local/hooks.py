@@ -252,7 +252,10 @@ _add(has_permission, "Prepared Report", "prepared_report_has_permission")
 # ------------------
 # Apply ZA chart patches in the current web / API worker so that the
 # setup wizard and any CoA-related flows understand the ZA template.
-before_request = ["za_local.accounts.setup_chart.apply_chart_patches_on_request"]
+before_request = [
+	"za_local.accounts.setup_chart.apply_chart_patches_on_request",
+	"za_local.payroll_scope.close_open_search",
+]
 after_request = ["za_local.payroll_audit.after_request"]
 after_job = ["za_local.payroll_audit.after_job"]
 
@@ -277,6 +280,9 @@ after_job = ["za_local.payroll_audit.after_job"]
 # auth_hooks = [
 #     "za_local.auth.validate"
 # ]
+override_whitelisted_methods = {
+	"hrms.payroll.doctype.payroll_entry.payroll_entry.get_payroll_entries_for_jv": "za_local.payroll_scope.payroll_entries_for_journal",
+}
 
 # Translation
 # ------------------
