@@ -300,6 +300,7 @@ class TestRecords(SiteCase):
 		for key, company in (("A", A), ("B", B)):
 			row("Salary Structure", f"ZZ-{key}", company=company)
 			row("Leave Application", f"ZZ-{key}", company=company, employee=f"ZZ-EMP-{key}")
+			row("Attendance Request", f"ZZ-R{key}", company=None, employee=f"ZZ-EMP-{key}")
 			own = {"company": A, "employee": "ZZ-EMP-A"}
 			for values in (
 				{"doctype": "Salary Slip", **own, "salary_structure": f"ZZ-{key}"},
@@ -307,6 +308,7 @@ class TestRecords(SiteCase):
 				{"doctype": "Employee", "company": A, "reports_to": f"ZZ-EMP-{key}"},
 				{"doctype": "Attendance", **own, "leave_application": f"ZZ-{key}"},
 				{"doctype": "Training Event", "company": A, "employees": [{"employee": f"ZZ-EMP-{key}"}]},
+				{"doctype": "Attendance", **own, "attendance_request": f"ZZ-R{key}"},
 				{"doctype": "Training Result", "employees": [{"employee": f"ZZ-EMP-{key}"}]},
 			):
 				with self.subTest(values["doctype"], key=key):
@@ -518,9 +520,9 @@ class TestGivingAccess(SiteCase):
 
 class TestShares(SiteCase):
 	def share(self, doctype, name, **values):
-		return frappe.get_doc(
-			{"doctype": "DocShare", "share_doctype": doctype, "share_name": name, "read": 1, **values}
-		).insert(ignore_permissions=True)
+		doc = frappe.get_doc({"doctype": "DocShare", "share_doctype": doctype, "share_name": name, "read": 1, **values})
+		doc.flags.ignore_share_permission = True  # as HRMS does it
+		return doc.insert(ignore_permissions=True)
 
 	def test_payroll_records_are_not_shared(self):
 		row("Prepared Report", "ZZ-PR", report_name="Salary Register")
@@ -532,6 +534,74 @@ class TestShares(SiteCase):
 			for target in ({"user": USER}, {"everyone": 1}):
 				with self.subTest(f"{doctype} {target}"):
 					self.assertRaises(frappe.PermissionError, self.share, doctype, name, **target)
+
+	def shared_with(self, doctype, name, user):
+		self.share(doctype, name, user=user)
+		shared = frappe.has_permission(doctype, "read", doc=name, user=user)
+		frappe.db.delete("DocShare", {"share_doctype": doctype, "share_name": name})
+		return shared
+
+	def test_shares_of_stored_reports_about_employees(self):
+		from frappe.core.doctype.prepared_report.prepared_report import download_attachment
+
+		plain = "zz-plain@example.invalid"
+		row("User", plain, email=plain, first_name="Synthetic", enabled=1, user_type="System User")
+		for report in ("Monthly Attendance Sheet", "Employee Leave Balance"):
+			with self.subTest(report):
+				row("Prepared Report", f"ZZ-{report}", report_name=report, status="Completed")
+				self.assertRaises(frappe.PermissionError, self.share, "Prepared Report", f"ZZ-{report}", user=USER)
+				self.assertRaises(frappe.PermissionError, self.share, "Prepared Report", f"ZZ-{report}", everyone=1)
+				self.assertTrue(self.shared_with("Prepared Report", f"ZZ-{report}", plain))
+				frappe.set_user(USER)
+				self.assertRaises((frappe.PermissionError, frappe.ValidationError), download_attachment, f"ZZ-{report}")
+				frappe.set_user("Administrator")
+		# shared first, and then the user gets a payroll role
+		self.share("Prepared Report", "ZZ-Employee Leave Balance", user=plain)
+		row("User Permission", "zz-plain-perm", user=plain, allow="Company", for_value=A, apply_to_all_doctypes=1)
+		doc = frappe.get_doc("User", plain)
+		doc.append("roles", {"role": "HR User"})
+		self.assertRaises(frappe.PermissionError, doc.save)
+
+	def test_shares_of_every_other_limited_record(self):
+		names = {}
+		for doctype in frappe.get_all("DocType", filters={"istable": 0, "issingle": 0, "is_virtual": 0}, pluck="name"):
+			company, employee = payroll_scope.people_fields(doctype)
+			if (company or employee) and frappe.db.table_exists(doctype):
+				row(doctype, "ZZ-B", **({"company": B} if company else {}), **{field: "ZZ-EMP-B" for field in employee})
+				names[doctype] = "ZZ-B"
+		row("Salary Slip", "ZZ-SLIP-B", company=B, employee="ZZ-EMP-B")
+		row("File", "ZZ-FILE", file_name="x", attached_to_doctype="Salary Slip", attached_to_name="ZZ-SLIP-B", is_private=1)
+		row("Tag Link", "ZZ-TAG", tag="x", document_type="Salary Slip", document_name="ZZ-SLIP-B")
+		row("Auto Repeat", "ZZ-AUTO", reference_doctype="Salary Slip", reference_document="ZZ-SLIP-B")
+		row("Contract", "ZZ-CONTRACT", party_type="Employee", party_name="ZZ-EMP-B")
+		names.update({"File": "ZZ-FILE", "Tag Link": "ZZ-TAG", "Auto Repeat": "ZZ-AUTO", "Contract": "ZZ-CONTRACT"})
+		for doctype, name in names.items():
+			for target in ({"user": USER}, {"everyone": 1}):
+				with self.subTest(f"{doctype} {target}"):
+					self.assertRaises(frappe.PermissionError, self.share, doctype, name, **target)
+
+	def test_names_and_titles_of_foreign_records(self):
+		"""Tags, repeat rules and contracts name a record or an employee."""
+		self.read_right("Salary Slip")
+		for doctype in ("Tag Link", "Auto Repeat", "Contract"):
+			self.read_right(doctype)
+		for key, company in (("A", A), ("B", B)):
+			row("Salary Slip", f"ZZ-{key}", company=company, employee=f"ZZ-EMP-{key}", _user_tags=",zztag")
+			frappe.db.set_value("Salary Slip", f"ZZ-{key}", "_user_tags", ",zztag")
+			row("Tag Link", f"ZZ-{key}", tag="zztag", document_type="Salary Slip", document_name=f"ZZ-{key}", title="Synthetic")
+			row("Auto Repeat", f"ZZ-{key}", reference_doctype="Salary Slip", reference_document=f"ZZ-{key}")
+			row("Contract", f"ZZ-{key}", party_type="Employee", party_name=f"ZZ-EMP-{key}")
+		row("Contract", "ZZ-C", party_type="Customer", party_name="x")
+		for doctype in ("Tag Link", "Auto Repeat", "Contract"):
+			with self.subTest(doctype):
+				self.assertEqual([self.may_read(doctype, f"ZZ-{key}") for key in "AB"], [True, False])
+				self.assertNotIn("ZZ-B", self.names(doctype))
+		self.assertEqual(self.names("Contract"), ["ZZ-A", "ZZ-C"])
+		tagged = "frappe.desk.doctype.tag.tag.get_tagged_docs"
+		replacement = frappe.get_attr(frappe.override_whitelisted_method(tagged))
+		self.assertEqual(sorted(r[0] for r in replacement("Salary Slip", "%zztag%")), ["ZZ-A", "ZZ-B"])
+		frappe.set_user(USER)
+		self.assertEqual([r[0] for r in replacement("Salary Slip", "%zztag%")], ["ZZ-A"])
 
 	def test_shares_of_records_about_people(self):
 		approver = "zz-approver@example.invalid"

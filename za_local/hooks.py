@@ -239,7 +239,9 @@ for _dt in _release.DISABLED_DOCTYPES:
 _add(has_permission, "Prepared Report", "prepared_report_has_permission")
 _add(has_permission, "*", "people_has_permission")
 _add(permission_query_conditions, "*", "people_query_conditions")
-_add(permission_query_conditions, "File", "file_query_conditions")
+for _dt in _release.REFERENCES:
+	_add(has_permission, _dt, "reference_has_permission")
+	_add(permission_query_conditions, _dt, "reference_query_conditions")
 
 # Document Events for Specific Workflows
 # ------------------

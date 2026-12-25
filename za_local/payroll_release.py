@@ -96,10 +96,18 @@ RECORD_DOCTYPES = (*COMPANY_FIELD, *SHARED_DOCTYPES)
 # to the Companies of the user too. A record that names neither a Company nor an Employee stays as the framework decides.
 PEOPLE_MODULES = (*PAYROLL_MODULES, "HR", "SA Labour", "SA COIDA")
 
-# Functions of HRMS that read payroll records or employees without asking for permission, and what takes their place.
+# Functions of HRMS and Frappe that read payroll records or employees without asking for permission, and what takes their place.
 OPEN_FUNCTIONS = {
 	"hrms.payroll.doctype.payroll_entry.payroll_entry.get_payroll_entries_for_jv": "za_local.payroll_scope.payroll_entries_for_journal",
 	"hrms.payroll.doctype.payroll_entry.payroll_entry.employee_query": "za_local.payroll_scope.employees_for_payroll",
 	"hrms.hr.doctype.department_approver.department_approver.get_approvers": "za_local.payroll_scope.approvers_for_employee",
 	"hrms.hr.doctype.employee_referral.employee_referral.create_additional_salary": "za_local.payroll_scope.additional_salary_for_referral",
+	"frappe.desk.doctype.tag.tag.get_tagged_docs": "za_local.payroll_scope.tagged_records",
+}
+
+# DocTypes that hold a name or a title of another record, with the two fields that lead to it.
+REFERENCES = {
+	"File": ("attached_to_doctype", "attached_to_name"),
+	"Tag Link": ("document_type", "document_name"),
+	"Auto Repeat": ("reference_doctype", "reference_document"),
 }
