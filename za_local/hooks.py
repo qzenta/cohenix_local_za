@@ -237,6 +237,8 @@ for _dt in _release.DISABLED_DOCTYPES:
 	_add(has_permission, _dt, "disabled_has_permission")
 	_add(permission_query_conditions, _dt, "disabled_query_conditions")
 _add(has_permission, "Prepared Report", "prepared_report_has_permission")
+_add(has_permission, "*", "people_has_permission")
+_add(permission_query_conditions, "*", "people_query_conditions")
 
 # Document Events for Specific Workflows
 # ------------------
@@ -280,9 +282,7 @@ after_job = ["za_local.payroll_audit.after_job"]
 # auth_hooks = [
 #     "za_local.auth.validate"
 # ]
-override_whitelisted_methods = {
-	"hrms.payroll.doctype.payroll_entry.payroll_entry.get_payroll_entries_for_jv": "za_local.payroll_scope.payroll_entries_for_journal",
-}
+override_whitelisted_methods = {**_release.OPEN_FUNCTIONS}
 
 # Translation
 # ------------------

@@ -91,3 +91,15 @@ COMPANY_FIELD = {
 SHARED_DOCTYPES = ("Income Tax Slab",)
 
 RECORD_DOCTYPES = (*COMPANY_FIELD, *SHARED_DOCTYPES)
+
+# DocTypes in these modules, and every other DocType with a field "employee", hold records about people. For a payroll user they are limited
+# to the Companies of the user too. A record that names neither a Company nor an Employee stays as the framework decides.
+PEOPLE_MODULES = (*PAYROLL_MODULES, "HR", "SA Labour", "SA COIDA")
+
+# Functions of HRMS that read payroll records or employees without asking for permission, and what takes their place.
+OPEN_FUNCTIONS = {
+	"hrms.payroll.doctype.payroll_entry.payroll_entry.get_payroll_entries_for_jv": "za_local.payroll_scope.payroll_entries_for_journal",
+	"hrms.payroll.doctype.payroll_entry.payroll_entry.employee_query": "za_local.payroll_scope.employees_for_payroll",
+	"hrms.hr.doctype.department_approver.department_approver.get_approvers": "za_local.payroll_scope.approvers_for_employee",
+	"hrms.hr.doctype.employee_referral.employee_referral.create_additional_salary": "za_local.payroll_scope.additional_salary_for_referral",
+}

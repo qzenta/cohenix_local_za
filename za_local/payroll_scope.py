@@ -10,6 +10,7 @@ pass by the record permissions. Five parts close that. Every part can only refus
 2. Records. For the DocTypes in RECORD_DOCTYPES (payroll_release.py) a payroll user is refused every record of another Company and every
    record without a Company, and with no Company permission gets no record at all. Payroll records cannot be shared, because a share would
    pass by these checks. EMP501 Reconciliation keeps its own rule for shares (emp501_company_scope.py).
+   Other records about people (leave, attendance, claims and so on) of another Company are refused to a payroll user as well.
 3. Reports. A payroll report runs only if it is switched on (payroll_release.py) and only for one Company that the user may use:
    - no Company permission: refused;
    - a Company outside the user's Company permissions, or a Company filter that is not one plain name: refused;
@@ -19,7 +20,7 @@ pass by the record permissions. Five parts close that. Every part can only refus
    The checks sit in the Report class, so every caller passes them: the report page, the API, export, dashboards and e-mailed reports.
    Payroll reports are never stored as prepared reports, because a stored result would outlive a change of the user's Company.
 4. Switched-off DocTypes. Records are refused and lists are empty for everyone except Administrator.
-5. One search of HRMS. It finds payroll entries for a journal entry and asks for no permission. It is replaced by one that does.
+5. Functions of HRMS that ask for no permission (OPEN_FUNCTIONS). They are replaced by ones that do, for search boxes and for direct calls.
 
 A Company permission counts only if it applies to all DocTypes. The only exempt account is Administrator, and a switched-off report is
 refused to Administrator too.
@@ -42,8 +43,10 @@ from za_local.payroll_release import (
 	DISABLED_DOCTYPES,
 	ENABLED_DOCTYPES,
 	ENABLED_REPORTS,
+	OPEN_FUNCTIONS,
 	OTHER_PAYROLL_REPORTS,
 	PAYROLL_MODULES,
+	PEOPLE_MODULES,
 	RECORD_DOCTYPES,
 	SHARED_DOCTYPES,
 )
@@ -251,6 +254,58 @@ def query_conditions(user=None, doctype=None):
 	return condition
 
 
+def people_fields(doctype):
+	"""(has a Company, fields that name the Employee) for the other DocTypes that hold records about people, else (False, [])."""
+	if doctype in RECORD_DOCTYPES or doctype in DISABLED_DOCTYPES:
+		return False, []  # these have a stricter rule
+	meta = frappe.get_meta(doctype)
+	employee = [
+		df.fieldname
+		for df in meta.get("fields", {"fieldtype": "Link", "options": "Employee"})
+		if df.fieldname == "employee" or (df.reqd and meta.module in PEOPLE_MODULES)
+	]
+	if meta.module not in PEOPLE_MODULES and "employee" not in employee:
+		return False, []
+	company = meta.get_field("company")
+	return bool(company and company.fieldtype == "Link" and company.options == "Company"), employee
+
+
+def people_has_permission(doc, ptype=None, user=None):
+	"""has_permission hook for every DocType. Refuses a payroll user a record about people of a Company the user may not use."""
+	user = user or frappe.session.user
+	if not scoped(user):
+		return True
+	company, employee = people_fields(doc.doctype)
+	if not (company or employee):
+		return True
+	fields = [*(["company"] if company else []), *employee]
+	# as it is saved, and as it is handed in now
+	saved = frappe.db.get_value(doc.doctype, doc.name, fields, as_dict=True) if doc.name and not doc.meta.issingle else None
+	found = set()
+	for values in filter(None, (saved, doc)):
+		found |= {values.get("company")} if company else set()
+		found |= {frappe.db.get_value("Employee", values.get(field), "company") for field in employee if values.get(field)}
+	return found - {None, ""} <= set(allowed_companies(user))
+
+
+def people_query_conditions(user=None, doctype=None):
+	"""permission_query_conditions hook for every DocType, with the same rule for lists."""
+	user = user or frappe.session.user
+	if not doctype or not scoped(user):
+		return ""
+	company, employee = people_fields(doctype)
+	if not (company or employee) or frappe.get_meta(doctype).get("is_virtual"):
+		return ""
+	names = ", ".join(frappe.db.escape(c, percent=False) for c in allowed_companies(user)) or "''"
+	conditions = [f"ifnull(`tab{doctype}`.`company`, '') in ('', {names})"] if company else []
+	conditions += [
+		f"(ifnull(`tab{doctype}`.`{field}`, '') = '' or `tab{doctype}`.`{field}` in "
+		f"(select `name` from `tabEmployee` where `company` in ({names})))"
+		for field in employee
+	]
+	return " and ".join(conditions)
+
+
 def _no_share(doctype, name):
 	if doctype == "EMP501 Reconciliation":
 		return False
@@ -405,20 +460,19 @@ def prepared_report_has_permission(doc, ptype=None, user=None):
 
 
 # ---------------------------------------------------------------------------
-# The search for payroll entries in a journal entry
+# Functions of HRMS that ask for no permission (OPEN_FUNCTIONS in payroll_release.py)
 # ---------------------------------------------------------------------------
-
-OPEN_SEARCH = "hrms.payroll.doctype.payroll_entry.payroll_entry.get_payroll_entries_for_jv"
 
 
 def close_open_search():
-	"""before_request hook. The search box of a journal entry sends the name of the HRMS function as a value.
+	"""before_request hook. A search box sends the name of its function as a value.
 
 	A request that calls the function itself is covered by override_whitelisted_methods in hooks.py.
 	"""
 	form = frappe.local.form_dict or {}
-	if form.get("query") == OPEN_SEARCH:
-		form["query"] = "za_local.payroll_scope.payroll_entries_for_journal"
+	query = form.get("query")
+	if isinstance(query, str) and query in OPEN_FUNCTIONS:
+		form["query"] = OPEN_FUNCTIONS[query]
 
 
 @frappe.whitelist()
@@ -426,7 +480,7 @@ def close_open_search():
 def payroll_entries_for_journal(
 	doctype: str, txt: str, searchfield: str, start: int, page_len: int, filters: dict | None = None
 ) -> list:
-	"""The search of HRMS (OPEN_SEARCH) with the permissions of the user."""
+	"""The search of HRMS for a journal entry, with the permissions of the user."""
 	if not frappe.has_permission("Payroll Entry", "read"):
 		return []
 	used = frappe.get_all("Journal Entry Account", {"reference_type": "Payroll Entry"}, pluck="reference_name")
@@ -438,3 +492,54 @@ def payroll_entries_for_journal(
 		limit_page_length=page_len,
 		as_list=True,
 	)
+
+
+@frappe.whitelist()
+@frappe.validate_and_sanitize_search_inputs
+def employees_for_payroll(
+	doctype: str, txt: str, searchfield: str, start: int, page_len: int, filters: dict | None = None
+) -> list:
+	"""The search of HRMS for the employees of a payroll entry, only for one Company that the user may use."""
+	from hrms.payroll.doctype.payroll_entry.payroll_entry import employee_query
+
+	user = frappe.session.user
+	company = (filters or {}).get("company")
+	# the DocType that is filled in, and the three that the search reads
+	if not all(
+		frappe.has_permission(needed, "read")
+		for needed in ("Payroll Entry", "Employee", "Salary Structure", "Salary Structure Assignment")
+	):
+		return []
+	if not isinstance(company, str) or (scoped(user) and company not in allowed_companies(user)):
+		return []
+	return employee_query(doctype, txt, searchfield, start, page_len, filters)
+
+
+@frappe.whitelist()
+@frappe.validate_and_sanitize_search_inputs
+def approvers_for_employee(
+	doctype: str, txt: str, searchfield: str, start: int, page_len: int, filters: dict | None = None
+) -> list:
+	"""The search of HRMS for the approvers of an employee, only for an Employee that the user may read."""
+	from hrms.hr.doctype.department_approver.department_approver import get_approvers
+
+	employee = (filters or {}).get("employee")
+	if not isinstance(employee, str) or not frappe.has_permission("Employee", "read", employee):
+		return []
+	department = filters.get("department")
+	if department and not isinstance(department, str):
+		return []
+	if department and frappe.db.get_value("Department", department, "company") not in (
+		None, "", frappe.db.get_value("Employee", employee, "company")
+	):
+		return []
+	return get_approvers(doctype, txt, searchfield, start, page_len, filters)
+
+
+@frappe.whitelist()
+def additional_salary_for_referral(employee_referral: str):
+	"""The function of HRMS that fills in an additional salary from an employee referral, only for a referral that the user may read."""
+	from hrms.hr.doctype.employee_referral.employee_referral import create_additional_salary
+
+	frappe.has_permission("Employee Referral", "read", employee_referral, throw=True)
+	return create_additional_salary(employee_referral)

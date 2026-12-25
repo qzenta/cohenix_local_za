@@ -4,6 +4,7 @@ Synthetic data only. The rows are written directly, because these tests are abou
 Everything is rolled back.
 """
 
+import inspect
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -18,6 +19,8 @@ from za_local.payroll_release import (
 	COMPANY_FIELD,
 	DISABLED_DOCTYPES,
 	ENABLED_DOCTYPES,
+	OPEN_FUNCTIONS,
+	RECORD_DOCTYPES,
 	SHARED_DOCTYPES,
 )
 from za_local.utils.hrms_detection import is_hrms_installed
@@ -183,6 +186,72 @@ class TestRecords(SiteCase):
 				row(doctype, "ZZ-X", company=A, employee="ZZ-EMP-A")
 				self.assertEqual(self.names(doctype), [])
 				self.assertFalse(self.may_read(doctype, "ZZ-X"))
+				for ptype in ("create", "write", "submit", "cancel", "delete"):
+					self.assertFalse(frappe.has_permission(doctype, ptype, doc="ZZ-X", user=USER))
+				frappe.set_user(USER)
+				self.assertRaises(frappe.PermissionError, frappe.get_doc({"doctype": doctype, "company": A}).insert)
+				frappe.set_user("Administrator")
+
+	def people_doctypes(self):
+		for doctype in frappe.get_all("DocType", filters={"istable": 0, "issingle": 0, "is_virtual": 0}, pluck="name"):
+			company, employee = payroll_scope.people_fields(doctype)
+			if (company or employee) and frappe.db.table_exists(doctype):
+				yield doctype, company, employee
+
+	def test_other_records_about_people(self):
+		found = {doctype for doctype, _company, _employee in self.people_doctypes()}
+		self.assertTrue({"Attendance", "Leave Application", "Expense Claim", "Employee Checkin", "Employee Referral"} <= found)
+		self.assertFalse(found & {"Journal Entry", "GL Entry", "Sales Invoice", "Account", *RECORD_DOCTYPES, *DISABLED_DOCTYPES})
+		for doctype, company, employee in self.people_doctypes():
+			with self.subTest(doctype):
+				self.read_right(doctype)
+				for key, own in (("A", A), ("B", B), ("N", None)):
+					links = frappe.get_meta(doctype).get("fields", {"fieldtype": "Link", "options": "Company"}) if company else []
+					values = {df.fieldname: own for df in links}
+					values.update({field: own and f"ZZ-EMP-{key}" for field in employee})
+					row(doctype, f"ZZ-{key}", **values)
+				# whether a record without a Company is shown is a setting of the framework (strict user permissions)
+				self.assertEqual([n for n in self.names(doctype) if n != "ZZ-N"], ["ZZ-A"])
+				self.assertEqual([self.may_read(doctype, "ZZ-" + k) for k in "AB"], [True, False])
+				if company and employee:
+					row(doctype, "ZZ-M", company=A, **{field: "ZZ-EMP-B" for field in employee})
+					self.assertNotIn("ZZ-M", self.names(doctype))
+					self.assertFalse(self.may_read(doctype, "ZZ-M"))
+
+	def test_a_foreign_record_about_people_cannot_be_handed_in_as_an_own_one(self):
+		self.read_right("Attendance")
+		row("Attendance", "ZZ-B", company=B, employee="ZZ-EMP-B")
+		doc = frappe.get_doc({"doctype": "Attendance", "name": "ZZ-B", "company": A, "employee": "ZZ-EMP-A"})
+		self.assertFalse(payroll_scope.people_has_permission(doc, "write", USER))
+		doc.name = "ZZ-NEW"
+		self.assertTrue(payroll_scope.people_has_permission(doc, "create", USER))
+
+	def test_other_records_about_people_without_a_company_permission(self):
+		frappe.db.delete("User Permission", {"name": self.permission.name})
+		self.forget()
+		for doctype in ("Attendance", "Leave Application", "Expense Claim", "Employee Checkin"):
+			with self.subTest(doctype):
+				self.read_right(doctype)
+				row(doctype, "ZZ-A", employee="ZZ-EMP-A")
+				self.assertEqual(self.names(doctype), [])
+				self.assertFalse(self.may_read(doctype, "ZZ-A"))
+
+	def test_permission_for_a_parent_company(self):
+		"""The framework adds the child Companies of a permitted Company. For payroll the permission counts for the named Company alone."""
+		last = frappe.db.sql("select max(rgt) from `tabCompany`")[0][0] or 0
+		frappe.db.set_value("Company", A, {"is_group": 1, "lft": last + 1, "rgt": last + 4}, update_modified=False)
+		frappe.db.set_value("Company", B, {"parent_company": A, "lft": last + 2, "rgt": last + 3}, update_modified=False)
+		self.forget()
+		self.assertIn(B, str(frappe.permissions.get_user_permissions(USER)["Company"]))
+		for doctype in ("Employee", "Salary Slip", "EMP201 Submission", "EMP501 Reconciliation", "Attendance"):
+			with self.subTest(doctype):
+				self.read_right(doctype)
+				p = "ZZ-EMP-" if doctype == "Employee" else "ZZ-"
+				for key, company in (("A", A), ("B", B)):
+					if doctype != "Employee":
+						row(doctype, p + key, company=company)
+				self.assertEqual(self.names(doctype), [p + "A"])
+				self.assertFalse(self.may_read(doctype, p + "B"))
 
 	def test_active_tax_directive_of_a_foreign_employee(self):
 		from za_local.sa_payroll.doctype.tax_directive.tax_directive import get_active_directive
@@ -236,6 +305,101 @@ class TestRequests(SiteCase):
 		self.assertEqual([r[0] for r in direct], ["ZZ-A"])
 
 
+	def test_replacements_take_the_same_values(self):
+		"""If a new HRMS version changes one of these functions, this test shows it."""
+		for name, replacement in OPEN_FUNCTIONS.items():
+			with self.subTest(name):
+				old, new = frappe.get_attr(name), frappe.get_attr(replacement)
+				self.assertIn(old, frappe.whitelisted)
+				self.assertIn(new, frappe.whitelisted)
+				self.assertEqual(*(list(inspect.signature(inspect.unwrap(f)).parameters) for f in (old, new)))
+				self.assertEqual(frappe.get_hooks("override_whitelisted_methods")[name][-1], replacement)
+
+	def plain_user(self):
+		plain = "zz-plain@example.invalid"
+		row("User", plain, email=plain, first_name="Synthetic", enabled=1, user_type="System User")
+		return plain
+
+	def test_search_for_the_employees_of_a_payroll_entry(self):
+		query = "hrms.payroll.doctype.payroll_entry.payroll_entry.employee_query"
+		needed = ("Payroll Entry", "Employee", "Salary Structure", "Salary Structure Assignment")
+		for doctype in needed:
+			self.read_right(doctype)
+		for key, company in (("A", A), ("B", B)):
+			row(
+				"Salary Structure", f"ZZ-{key}", company=company, docstatus=1, is_active="Yes", currency="ZAR",
+				payroll_frequency="Monthly", salary_slip_based_on_timesheet=0,
+			)
+			row(
+				"Salary Structure Assignment", f"ZZ-{key}", company=company, docstatus=1, employee=f"ZZ-EMP-{key}",
+				salary_structure=f"ZZ-{key}", from_date="2026-01-01", currency="ZAR", payroll_payable_account="ZZ-PAYABLE",
+			)
+			frappe.db.set_value("Employee", f"ZZ-EMP-{key}", {"employee_name": "ZZ Person", "date_of_joining": "2020-01-01"})
+
+		def found(company, user=USER):
+			filters = {
+				"company": company, "currency": "ZAR", "payroll_frequency": "Monthly", "salary_slip_based_on_timesheet": 0,
+				"start_date": "2027-01-01", "end_date": "2027-01-31", "payroll_payable_account": "ZZ-PAYABLE",
+			}
+			searched = self.ask(
+				"frappe.desk.search.search_link", user=user, doctype="Employee", txt="", query=query, filters=filters, page_length=50
+			)
+			called = self.ask(
+				query, user=user, doctype="Employee", txt="", searchfield="name", start=0, page_len=50, filters=dict(filters)
+			)
+			self.assertEqual([r["value"] for r in searched], [r[0] for r in called])
+			return [r[0] for r in called]
+
+		self.assertEqual([found(c, "Administrator") for c in (A, B)], [["ZZ-EMP-A"], ["ZZ-EMP-B"]])
+		plain = self.plain_user()
+		self.assertEqual([found(c, plain) for c in (A, B)], [[], []])
+		self.assertEqual([found(c) for c in (A, B)], [["ZZ-EMP-A"], []])
+		for wrong in (None, "", ["in", [A, B]], ["like", "%"]):
+			self.assertEqual(found(wrong), [])
+		for doctype in needed:
+			with self.subTest(without=doctype):
+				right = {"parent": doctype, "role": "HR Manager", "permlevel": 0}
+				frappe.db.set_value("Custom DocPerm", right, "read", 0)
+				frappe.clear_cache(doctype=doctype)
+				self.forget()
+				self.assertFalse(frappe.has_permission(doctype, "read", user=USER))
+				self.assertEqual([found(c) for c in (A, B)], [[], []])
+				frappe.db.set_value("Custom DocPerm", right, "read", 1)
+				frappe.clear_cache(doctype=doctype)
+				self.forget()
+				self.assertEqual(found(A), ["ZZ-EMP-A"])
+		row("User Permission", "zz-scope-one", user=USER, allow="Company", for_value=B, applicable_for="Employee")
+		self.forget()
+		self.assertEqual(found(B), [])
+		frappe.db.delete("User Permission", {"user": USER})
+		self.forget()
+		self.assertEqual([found(c) for c in (A, B)], [[], []])
+
+	def test_approvers_and_referrals_of_a_foreign_employee(self):
+		approver = self.plain_user()
+		query = "hrms.hr.doctype.department_approver.department_approver.get_approvers"
+		referral = "hrms.hr.doctype.employee_referral.employee_referral.create_additional_salary"
+		self.read_right("Employee Referral")
+		self.read_right("Employee")
+		for key in "AB":
+			frappe.db.set_value("Employee", f"ZZ-EMP-{key}", "leave_approver", approver)
+			row("Employee Referral", f"ZZ-{key}", referrer=f"ZZ-EMP-{key}")
+
+		for key, company in (("A", A), ("B", B)):
+			row("Department", f"ZZ-DEP-{key}", department_name=f"ZZ-DEP-{key}", company=company)
+
+		def approvers(key, user=USER, **more):
+			filters = {"employee": f"ZZ-EMP-{key}", "doctype": "Leave Application", **more}
+			return len(self.ask(query, user=user, doctype="User", txt="", searchfield="name", start=0, page_len=20, filters=filters))
+
+		self.assertEqual([approvers("A"), approvers("B"), approvers("A", approver)], [1, 0, 0])
+		self.assertEqual([approvers("A", department=f"ZZ-DEP-{key}") for key in "AB"], [1, 0])
+		self.assertEqual(approvers("A", department=["in", ["ZZ-DEP-B"]]), 0)
+		self.assertEqual(self.ask(referral, employee_referral="ZZ-A").employee, "ZZ-EMP-A")
+		self.assertRaises(frappe.PermissionError, self.ask, referral, employee_referral="ZZ-B")
+		self.assertRaises(frappe.PermissionError, self.ask, referral, user=approver, employee_referral="ZZ-A")
+
+
 class TestGivingAccess(SiteCase):
 	def test_bulk_removal_leaves_no_access(self):
 		"""The framework deletes the rows without asking a hook."""
@@ -251,6 +415,22 @@ class TestGivingAccess(SiteCase):
 		frappe.db.delete("User Permission", {"name": self.permission.name})
 		doc = frappe.get_doc("User", USER)
 		doc.append("roles", {"role": "HR User"})
+		self.assertRaises(frappe.PermissionError, doc.save)
+
+	def test_role_profile_and_switching_an_account_on(self):
+		frappe.db.delete("User Permission", {"name": self.permission.name})
+		frappe.db.delete("Has Role", {"parent": USER})
+		row("Role Profile", "ZZ Profile", role_profile="ZZ Profile")
+		row("Has Role", "zz-role-profile", parent="ZZ Profile", parenttype="Role Profile", parentfield="roles", role="HR User")
+		self.forget()
+		doc = frappe.get_doc("User", USER)
+		doc.append("role_profiles", {"role_profile": "ZZ Profile"})
+		self.assertRaises(frappe.PermissionError, doc.save)
+		row("Has Role", "zz-role-off", parent=USER, parenttype="User", parentfield="roles", role="HR User")
+		frappe.db.set_value("User", USER, "enabled", 0)
+		self.forget()
+		doc = frappe.get_doc("User", USER)
+		doc.enabled = 1
 		self.assertRaises(frappe.PermissionError, doc.save)
 
 	def test_last_company_permission_stays(self):
@@ -360,6 +540,22 @@ class TestReports(SiteCase):
 		self.assertRaises(frappe.PermissionError, companies)
 		self.assertEqual(companies(company=B), [B])
 		self.assertEqual(self.names("Salary Slip"), ["ZZ-A", "ZZ-B"])
+
+	def test_real_emp201_report_and_its_export(self):
+		from frappe.desk.query_report import export_query
+
+		self.read_right("EMP201 Submission")
+		for key, company in (("A", A), ("B", B)):
+			row("EMP201 Submission", f"ZZ-{key}", company=company, docstatus=1, submission_period_start_date="2026-12-01", submission_period_end_date="2026-12-31")
+		dates = {"from_date": "2026-12-01", "to_date": "2026-12-31"}
+		frappe.set_user(USER)
+		self.assertNotIn(B, str(run("EMP201 Report", filters={**dates, "company": A})["result"]))
+		refused = (frappe.PermissionError, frappe.ValidationError)  # the framework may refuse the filter first
+		self.assertRaises(refused, run, "EMP201 Report", filters={**dates, "company": B})
+		for report in ("EMP201 Report", "Salary Register"):
+			form = {"report_name": report, "file_format_type": "CSV", "filters": frappe.as_json({**dates, "company": B})}
+			with patch.object(frappe.local, "form_dict", frappe._dict(form)):
+				self.assertRaises(refused, export_query)
 
 	def test_report_view_in_the_desk(self):
 		from frappe.desk import reportview
@@ -505,3 +701,25 @@ class TestRecorder(SiteCase):
 		self.assertTrue(found)
 		self.assertIn("ValueError", found[0].error)
 		self.assertNotIn("synthetic-password", str(found))
+
+	def test_password_in_a_real_save_when_the_record_fails(self):
+		"""A User record is saved with a new password and a protected change, and the Activity Log refuses the row."""
+		secret = "Synthetic-pass-phrase-4471"
+		frappe.get_doc("User", USER).share_with_self()
+		frappe.set_user(USER)
+		doc = frappe.get_doc("User", USER)
+		doc.login_after = 17
+		doc.new_password = secret
+		request = SimpleNamespace(method="POST", path="/", referrer=None)
+		form = frappe._dict(doc=frappe.as_json({"doctype": "User", "name": USER, "new_password": secret}))
+		with (
+			patch.object(payroll_audit, "_write", side_effect=ValueError(secret)),
+			patch.object(frappe.local, "request", request, create=True),
+			patch.object(frappe.local, "form_dict", form),
+		):
+			doc.save()
+		frappe.set_user("Administrator")
+		self.assertFalse(frappe.db.get_value("User", USER, "login_after"))
+		self.assertTrue(frappe.db.exists("Error Log", {"method": payroll_audit.NOT_RECORDED}))
+		for doctype in ("Error Log", "Activity Log", "Version", "Comment"):
+			self.assertNotIn(secret, str(frappe.get_all(doctype, fields=["*"], limit=20, order_by="creation desc")))
