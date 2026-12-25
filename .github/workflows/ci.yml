@@ -60,6 +60,9 @@ jobs:
       FRAPPE_BRANCH: ${{ matrix.erpnext_branch }}
       ERPNEXT_BRANCH: ${{ matrix.erpnext_branch }}
       HRMS_BRANCH: ${{ matrix.erpnext_branch }}
+      FRAPPE_COMMIT: 2871914b69b6e14a4b023d9b7cc52dc3e269cc1b
+      ERPNEXT_COMMIT: 8cf8a0a646cae7ceaa8726588f859f55d61558a2
+      HRMS_COMMIT: 7c037698ce57d1492f05a8b4a586a7578f722879
 
     steps:
       - name: Checkout app
