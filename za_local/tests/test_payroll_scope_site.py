@@ -603,6 +603,79 @@ class TestShares(SiteCase):
 		frappe.set_user(USER)
 		self.assertEqual([r[0] for r in replacement("Salary Slip", "%zztag%")], ["ZZ-A"])
 
+	def test_a_foreign_record_cannot_be_opened_by_changing_what_it_names(self):
+		"""The user hands in a saved record of Company B with another party, target or report. What is saved counts too."""
+		row("Salary Slip", "ZZ-SLIP-B", company=B, employee="ZZ-EMP-B")
+		saved = {
+			"Contract": {"party_type": "Employee", "party_name": "ZZ-EMP-B"},
+			"Payment Entry": {"party_type": "Employee", "party": "ZZ-EMP-B", "company": A},
+			"File": {"attached_to_doctype": "Salary Slip", "attached_to_name": "ZZ-SLIP-B", "file_name": "x"},
+			"Tag Link": {"document_type": "Salary Slip", "document_name": "ZZ-SLIP-B"},
+			"Auto Repeat": {"reference_doctype": "Salary Slip", "reference_document": "ZZ-SLIP-B"},
+			"Prepared Report": {"report_name": "Monthly Attendance Sheet"},
+			"Leave Application": {"employee": "ZZ-EMP-B", "company": B},
+			"Journal Entry": {"company": B},
+			"Salary Slip": {"employee": "ZZ-EMP-B", "company": B},
+		}
+		for doctype, values in saved.items():
+			row(doctype, "ZZ-B", **values)
+			others = {"company": A, "employee": "ZZ-EMP-A", "party_type": "Customer", "party": "x", "party_name": "x", "report_name": "ToDo"}
+			others.update({field: "ToDo" for field in ("attached_to_doctype", "document_type", "reference_doctype")})
+			others.update({field: "x" for field in ("attached_to_name", "document_name", "reference_document")})
+			for changed in ({k: others[k] for k in values if k in others}, dict.fromkeys(values)):
+				with self.subTest(doctype, changed=changed):
+					doc = frappe.get_doc({"doctype": doctype, "name": "ZZ-B", **changed})
+					hooks = [*frappe.get_hooks("has_permission").get(doctype, []), "za_local.payroll_scope.people_has_permission"]
+					hooks = [hook for hook in hooks if hook.startswith("za_local.payroll_scope")]
+					self.assertFalse(all(frappe.get_attr(hook)(doc, ptype="write", user=USER) for hook in hooks))
+
+	def test_tags_and_files_of_contracts_and_payments(self):
+		for doctype in ("Tag Link", "Auto Repeat", "File", "Contract", "Payment Entry"):
+			self.read_right(doctype)
+		for target, party in (("Contract", "party_name"), ("Payment Entry", "party")):
+			for key, party_type, name in (("A", "Employee", "ZZ-EMP-A"), ("B", "Employee", "ZZ-EMP-B"), ("C", "Customer", "ZZ-EMP-B")):
+				row(target, f"ZZ-{key}", **{"party_type": party_type, party: name}, **({"company": A} if target == "Payment Entry" else {}))
+				of = f"ZZ-{target}-{key}"
+				row("Tag Link", of, tag="x", document_type=target, document_name=f"ZZ-{key}")
+				row("Auto Repeat", of, reference_doctype=target, reference_document=f"ZZ-{key}")
+				row("File", of, file_name="x", attached_to_doctype=target, attached_to_name=f"ZZ-{key}", is_private=0)
+			for doctype in ("Tag Link", "Auto Repeat", "File"):
+				with self.subTest(doctype, target=target):
+					shown = [n for n in self.names(doctype) if n.startswith(f"ZZ-{target}-")]
+					self.assertEqual(shown, [f"ZZ-{target}-A", f"ZZ-{target}-C"])
+					self.assertEqual([self.may_read(doctype, f"ZZ-{target}-{key}") for key in "ABC"], [True, False, True])
+					self.assertRaises(frappe.PermissionError, self.share, doctype, f"ZZ-{target}-B", user=USER)
+
+	def test_list_of_stored_reports(self):
+		self.role("System Manager")
+		for name, report in (("ZZ-1", "Salary Register"), ("ZZ-2", "Monthly Attendance Sheet"), ("ZZ-3", "Document Share Report")):
+			row("Prepared Report", name, report_name=report, filters='{"employee": "ZZ-EMP-B"}')
+		self.assertEqual(self.names("Prepared Report"), ["ZZ-3"])
+
+	def test_employee_without_a_company(self):
+		self.read_right("Employee Checkin")
+		row("Employee", "ZZ-EMP-0", first_name="Synthetic", company="", status="Active")
+		row("Employee Checkin", "ZZ-0", employee="ZZ-EMP-0")
+		row("Contract", "ZZ-0", party_type="Employee", party_name="ZZ-EMP-0")
+		for left in (True, False):
+			if not left:
+				frappe.db.delete("User Permission", {"name": self.permission.name})
+				self.forget()
+			self.assertEqual(self.names("Employee Checkin"), [])
+			for doctype in ("Employee Checkin", "Contract"):
+				self.assertFalse(payroll_scope.people_has_permission(frappe.get_doc(doctype, "ZZ-0"), "read", USER))
+		self.assertTrue(payroll_scope.foreign_links(frappe.get_doc({"doctype": "Attendance", "employee": "ZZ-EMP-0"}), [A]))
+
+	def test_change_of_a_role_profile(self):
+		"""The framework saves every user of the profile, so the check of the user runs."""
+		row("Role Profile", "ZZ Profile", role_profile="ZZ Profile")
+		plain = "zz-plain@example.invalid"
+		row("User", plain, email=plain, first_name="Synthetic", enabled=1, user_type="System User")
+		row("User Role Profile", "zz-urp", parent=plain, parenttype="User", parentfield="role_profiles", role_profile="ZZ Profile")
+		row("Has Role", "zz-role-profile", parent="ZZ Profile", parenttype="Role Profile", parentfield="roles", role="HR User")
+		self.assertRaises(frappe.PermissionError, frappe.get_doc("Role Profile", "ZZ Profile").update_all_users)
+		self.assertFalse(frappe.db.exists("Has Role", {"parent": plain, "role": "HR User"}))
+
 	def test_shares_of_records_about_people(self):
 		approver = "zz-approver@example.invalid"
 		row("User", approver, email=approver, first_name="Synthetic", enabled=1, user_type="System User")
@@ -816,7 +889,7 @@ class TestReports(SiteCase):
 					self.assertRaises(frappe.PermissionError, run, name, filters={"company": company})
 				frappe.set_user("Administrator")
 				self.assertRaises(frappe.PermissionError, report.get_data, user=USER, filters={"company": B})
-				stored = SimpleNamespace(report_name=name)
+				stored = frappe.get_doc({"doctype": "Prepared Report", "report_name": name})
 				self.assertFalse(payroll_scope.prepared_report_has_permission(stored, "read", USER))
 				self.assertTrue(payroll_scope.prepared_report_has_permission(stored, "read", "Administrator"))
 

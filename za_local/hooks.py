@@ -237,6 +237,7 @@ for _dt in _release.DISABLED_DOCTYPES:
 	_add(has_permission, _dt, "disabled_has_permission")
 	_add(permission_query_conditions, _dt, "disabled_query_conditions")
 _add(has_permission, "Prepared Report", "prepared_report_has_permission")
+_add(permission_query_conditions, "Prepared Report", "prepared_report_query_conditions")
 _add(has_permission, "*", "people_has_permission")
 _add(permission_query_conditions, "*", "people_query_conditions")
 for _dt in _release.REFERENCES:

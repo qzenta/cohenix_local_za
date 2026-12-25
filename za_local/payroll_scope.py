@@ -14,6 +14,7 @@ pass by the record permissions. Five parts close that. Every part can only refus
    shared, because HRMS shares them with an approver, but not with everyone and not with a payroll user who may not use their Company.
    The same holds for a contract or a payment whose party is an Employee, for stored reports about employees, and for what holds the name
    of such a record: files, tags and repeat rules (REFERENCES).
+   What is saved counts as well as what the user hands in, so a record cannot be opened by changing what it names.
    Both kinds are refused too if they newly name a record of another Company, for example an Employee in a table of a payroll entry.
 3. Reports. A payroll report runs only if it is switched on (payroll_release.py) and only for one Company that the user may use:
    - no Company permission: refused;
@@ -285,25 +286,38 @@ def people_fields(doctype):
 	return bool(company and company.fieldtype == "Link" and company.options == "Company"), employee
 
 
+def party_field(doctype):
+	"""The field that can name an Employee as the party, for example of a contract or a payment."""
+	meta = frappe.get_meta(doctype)
+	return next((df.fieldname for df in meta.get("fields", {"fieldtype": "Dynamic Link", "options": "party_type"})), None)
+
+
 def people_has_permission(doc, ptype=None, user=None):
 	"""has_permission hook for every DocType. Refuses a payroll user a record about people of a Company the user may not use."""
 	user = user or frappe.session.user
 	if not scoped(user):
 		return True
 	allowed = allowed_companies(user)
-	if not people_record_allowed(doc, allowed):
+	if not people_record_allowed(doc, allowed) or _company_was_changed(doc, allowed):
 		return False
 	# records of payroll are looked at in has_permission
 	checked = doc.meta.module in PEOPLE_MODULES or any(people_fields(doc.doctype))
 	return not checked or doc.doctype in RECORD_DOCTYPES or not foreign_links(doc, allowed)
 
 
-def _company_fields(doctype):
-	"""The fields that lead to the Companies of a payroll record or a record about people."""
-	if doctype in COMPANY_FIELD:
-		return [COMPANY_FIELD[doctype]]
-	company, employee = people_fields(doctype)
-	return [*(["company"] if company else []), *employee]
+# accounting records that can hold payroll amounts, besides those that can name an Employee as the party
+PAYROLL_VOUCHERS = ("Journal Entry", "Advance Payment Ledger Entry", "Unreconcile Payment", "Repost Payment Ledger")
+
+
+def _company_was_changed(doc, allowed):
+	"""A saved accounting record, for example a payroll journal, that is handed in with another Company than it has.
+
+	The framework looks only at the Company that is handed in. All other DocTypes stay with the framework.
+	"""
+	if not doc.name or not (doc.doctype in PAYROLL_VOUCHERS or party_field(doc.doctype)) or not doc.meta.has_field("company"):
+		return False
+	saved = frappe.db.get_value(doc.doctype, doc.name, "company")
+	return bool(saved and saved != doc.get("company") and saved not in allowed)
 
 
 def _links(doc):
@@ -313,19 +327,24 @@ def _links(doc):
 	for row in rows:
 		for df in frappe.get_meta(row.doctype).get("fields", {"fieldtype": ["in", ["Link", "Dynamic Link"]]}):
 			target = df.options if df.fieldtype == "Link" else row.get(df.options)
-			if target and row.get(df.fieldname) and _company_fields(target):
+			if target and row.get(df.fieldname) and (target in COMPANY_FIELD or any(people_fields(target)) or party_field(target)):
 				found.add((target, row.get(df.fieldname)))
 	return found
 
 
 def _companies_of_names(doctype, names):
-	"""{name: set of Companies} of saved records."""
+	"""{name: set of Companies} of saved records. None stands for a payroll record or an Employee without a Company."""
+	if doctype in COMPANY_FIELD:
+		company, employee, party = COMPANY_FIELD[doctype] == "company", [f for f in [COMPANY_FIELD[doctype]] if f != "company"], None
+	else:
+		(company, employee), party = people_fields(doctype), party_field(doctype)
+	fields = ["name", *(["company"] if company else []), *employee, *(["party_type", party] if party else [])]
 	found = {}
-	fields = _company_fields(doctype)
-	for row in frappe.get_all(doctype, filters={"name": ["in", names]}, fields=["name", *fields]):
-		found[row.name] = {
-			row[field] if field == "company" else frappe.db.get_value("Employee", row[field], "company") for field in fields if row[field]
-		} - {None, ""}
+	for row in frappe.get_all(doctype, filters={"name": ["in", names]}, fields=fields):
+		people = [row[field] for field in employee] + ([row[party]] if party and row.party_type == "Employee" else [])
+		found[row.name] = {frappe.db.get_value("Employee", name, "company") or None for name in people if name}
+		if company and (row.company or doctype in COMPANY_FIELD):
+			found[row.name].add(row.company or None)
 	return found
 
 
@@ -345,28 +364,24 @@ def foreign_links(doc, allowed):
 	return foreign
 
 
-def party_field(doctype):
-	"""The field that can name an Employee as the party, for example of a contract or a payment."""
-	meta = frappe.get_meta(doctype)
-	return next((df.fieldname for df in meta.get("fields", {"fieldtype": "Dynamic Link", "options": "party_type"})), None)
-
-
 def people_record_allowed(doc, allowed):
+	"""A record without a Company stays as the framework decides. An Employee without a Company is nobody's and is refused."""
 	company, employee = people_fields(doc.doctype)
 	party = party_field(doc.doctype)
-	if party and doc.get("party_type") == "Employee" and doc.get(party):
-		if frappe.db.get_value("Employee", doc.get(party), "company") not in (None, "", *allowed):
-			return False
-	if not (company or employee):
+	if not (company or employee or party):
 		return True
-	fields = [*(["company"] if company else []), *employee]
+	fields = [*(["company"] if company else []), *employee, *(["party_type", party] if party else [])]
 	# as it is saved, and as it is handed in now
 	saved = frappe.db.get_value(doc.doctype, doc.name, fields, as_dict=True) if doc.name and not doc.meta.issingle else None
-	found = set()
 	for values in filter(None, (saved, doc)):
-		found |= {values.get("company")} if company else set()
-		found |= {frappe.db.get_value("Employee", values.get(field), "company") for field in employee if values.get(field)}
-	return found - {None, ""} <= set(allowed)
+		people = [values.get(field) for field in employee]
+		if party and values.get("party_type") == "Employee":
+			people.append(values.get(party))
+		if company and values.get("company") and values.get("company") not in allowed:
+			return False
+		if any(frappe.db.get_value("Employee", name, "company") not in allowed for name in people if name):
+			return False
+	return True
 
 
 def people_query_conditions(user=None, doctype=None):
@@ -378,7 +393,7 @@ def people_query_conditions(user=None, doctype=None):
 	party = party_field(doctype)
 	if not (company or employee or party) or frappe.get_meta(doctype).get("is_virtual"):
 		return ""
-	names = ", ".join(frappe.db.escape(c, percent=False) for c in allowed_companies(user)) or "''"
+	names = ", ".join(frappe.db.escape(c, percent=False) for c in allowed_companies(user)) or "NULL"
 	conditions = [f"ifnull(`tab{doctype}`.`company`, '') in ('', {names})"] if company else []
 	conditions += [
 		f"(ifnull(`tab{doctype}`.`{field}`, '') = '' or `tab{doctype}`.`{field}` in "
@@ -399,7 +414,10 @@ def is_covered(doctype):
 		doctype in RECORD_DOCTYPES
 		or doctype in DISABLED_DOCTYPES
 		or doctype == "Prepared Report"
-		or (frappe.db.exists("DocType", doctype) and (frappe.get_meta(doctype).module in PEOPLE_MODULES or any(people_fields(doctype))))
+		or (
+			frappe.db.exists("DocType", doctype)
+			and (frappe.get_meta(doctype).module in PEOPLE_MODULES or any(people_fields(doctype)) or party_field(doctype))
+		)
 	)
 
 
@@ -416,16 +434,40 @@ def reference_query_conditions(user=None, doctype=None):
 	for table, parent in (("DocField", "parent"), ("Custom Field", "dt")):
 		covered |= set(frappe.get_all(table, filters={"fieldname": "employee", "options": "Employee"}, pluck=parent))
 	names = ", ".join(frappe.db.escape(d, percent=False) for d in sorted(covered))
-	return f"ifnull(`tab{doctype}`.`{REFERENCES[doctype][0]}`, '') not in ({names})"
+	target, name = (f"`tab{doctype}`.`{field}`" for field in REFERENCES[doctype])
+	conditions = [f"ifnull({target}, '') not in ({names})"]
+	# a contract or a payment only if its party is an Employee of another Company
+	companies = ", ".join(frappe.db.escape(c, percent=False) for c in allowed_companies(user)) or "NULL"
+	parties = set(frappe.get_all("DocField", filters={"fieldtype": "Dynamic Link", "options": "party_type"}, pluck="parent"))
+	parties = parties - covered - set(frappe.get_all("DocType", filters={"istable": 1}, pluck="name"))
+	conditions += [
+		f"({target} != {frappe.db.escape(d, percent=False)} or {name} not in (select `name` from `tab{d}` where `party_type` = 'Employee' "
+		f"and `{party_field(d)}` not in (select `name` from `tabEmployee` where `company` in ({companies}))))"
+		for d in sorted(parties)
+		if party_field(d) and frappe.db.table_exists(d) and doctype != d
+	]
+	return f"({target} is null or ({' and '.join(conditions)}))"
+
+
+def _as_saved_and_handed_in(doc, fields):
+	"""The values of these fields in the saved record and in the one that the user hands in. Both must be allowed."""
+	saved = frappe.db.get_value(doc.doctype, doc.name, fields, as_dict=True) if doc.name else None
+	return {tuple(values.get(field) for field in fields) for values in filter(None, (saved, doc))}
 
 
 def reference_has_permission(doc, ptype=None, user=None):
 	"""has_permission hook for REFERENCES. Who may not read the covered record may not read what holds its name."""
 	user = user or frappe.session.user
-	target, name = (doc.get(field) for field in REFERENCES[doc.doctype])
-	if user in BREAK_GLASS or not (target and name) or not is_covered(target) or not frappe.db.exists(target, name):
+	if user in BREAK_GLASS:
 		return True
-	return bool(frappe.has_permission(target, "read", doc=name, user=user))
+	for target, name in _as_saved_and_handed_in(doc, REFERENCES[doc.doctype]):
+		if not (target and name) or not is_covered(target) or not frappe.db.exists(target, name):
+			continue
+		if party_field(target) and not _limited(target, name):
+			continue  # a contract with a customer
+		if not frappe.has_permission(target, "read", doc=name, user=user):
+			return False
+	return True
 
 
 def _no_share(doctype, name):
@@ -455,7 +497,9 @@ def _limited(doctype, name):
 	"""Is this a record that the checks above can refuse to a payroll user?"""
 	if doctype in REFERENCES:
 		target, target_name = frappe.db.get_value(doctype, name, REFERENCES[doctype]) or (None, None)
-		return bool(target and target_name and is_covered(target))
+		if not (target and target_name and is_covered(target)):
+			return False
+		return not party_field(target) or _limited(target, target_name)
 	if doctype == "Prepared Report":
 		return _is_people_report_name(frappe.db.get_value(doctype, name, "report_name"))
 	party = party_field(doctype)
@@ -667,11 +711,24 @@ def check_prepared_report(doc, method=None):
 		_deny(_("Payroll reports are not stored. Run the report directly."))
 
 
+def _stored_report_refused(name, user):
+	return _is_payroll_report_name(name) or (scoped(user) and _is_people_report_name(name))
+
+
 def prepared_report_has_permission(doc, ptype=None, user=None):
 	user = user or frappe.session.user
+	names = _as_saved_and_handed_in(doc, ("report_name",))
+	return user in BREAK_GLASS or not any(_stored_report_refused(name, user) for (name,) in names)
+
+
+def prepared_report_query_conditions(user=None, doctype=None):
+	"""permission_query_conditions hook for Prepared Report. The filters of a stored report can name an employee."""
+	user = user or frappe.session.user
 	if user in BREAK_GLASS:
-		return True
-	return not (_is_payroll_report_name(doc.report_name) or (scoped(user) and _is_people_report_name(doc.report_name)))
+		return ""
+	refused = [name for name in frappe.get_all("Report", pluck="name") if _stored_report_refused(name, user)]
+	names = ", ".join(frappe.db.escape(name, percent=False) for name in sorted(refused))
+	return f"ifnull(`tabPrepared Report`.`report_name`, '') not in ({names})" if names else ""
 
 
 # ---------------------------------------------------------------------------
